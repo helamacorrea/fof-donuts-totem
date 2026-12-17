@@ -48,7 +48,7 @@ export const softDrinks = { coca: 'Coca-Cola', guarana: 'Guaraná' };
 export const isDonut = product => product.category === 'donuts' && product.id !== 'nutella';
 export const isSoftDrink = product => product.id.startsWith('refri-');
 export const ingredients = product => ['xis', 'burgers'].includes(product.category)
-  ? product.description.replace(/\.$/, '').split(/, | e (?=[^,]+$)/).slice(1) : [];
+  ? product.removableIngredients ?? product.description.replace(/\.$/, '').split(/, | e (?=[^,]+$)/).slice(1) : [];
 export const abbreviations = {
   'hambúrguer': 'hamb', queijo: 'quei', presunto: 'pres', alface: 'alf', tomate: 'tom',
   maionese: 'maio', ovo: 'ovo', 'peito de frango': 'frg', bacon: 'bac',
@@ -64,8 +64,9 @@ export function priceCart(lines) {
   const donuts = count(isDonut);
   const sandwiches = count(line => ['xis', 'burgers'].includes(line.category));
   const subtotal = lines.reduce((sum, line) => sum + (line.cents + (line.nutella ? 400 : 0)) * line.quantity, 0);
-  const donutTotal = Math.floor(donuts / 4) * donutPrices[4] + donutPrices[donuts % 4];
-  const discount = donuts * donutPrices[1] - donutTotal;
+  const comboDonuts = count(line => isDonut(line) && line.cents === donutPrices[1]);
+  const donutTotal = Math.floor(comboDonuts / 4) * donutPrices[4] + donutPrices[comboDonuts % 4];
+  const discount = comboDonuts * donutPrices[1] - donutTotal;
   return {
     total: subtotal - discount, discount,
     issue: count(line => line.id === 'nutella' || line.nutella) > donuts ? 'Escolha um donut para cada adicional de Nutella.'

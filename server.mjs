@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { methods, mercadoPago, ProviderError } from './payments.mjs';
-import { products, priceCart, isDonut, isSoftDrink, ingredients, softDrinks } from './public/catalog.mjs';
+import { products as defaultProducts, categories, priceCart, isDonut, isSoftDrink, ingredients, softDrinks } from './public/catalog.mjs';
 
 const mode = process.env.PAYMENT_MODE || 'mock';
 const terminal = process.env.MP_TERMINAL_ID || 'NEWLAND_N950__SBX0000001';
@@ -49,6 +49,8 @@ db.exec(`
   CREATE UNIQUE INDEX IF NOT EXISTS one_open_payment ON attempts ((1))
     WHERE status IN ('pending', 'canceling', 'review');
   CREATE TABLE IF NOT EXISTS unavailable_products (id TEXT PRIMARY KEY);
+  CREATE TABLE IF NOT EXISTS product_changes (id TEXT PRIMARY KEY, product TEXT);
+  CREATE TABLE IF NOT EXISTS product_photos (id TEXT PRIMARY KEY, mime TEXT NOT NULL, bytes BLOB NOT NULL);
 `);
 if (!db.prepare('PRAGMA table_info(orders)').all().some(column => column.name === 'dining')) {
   db.exec("ALTER TABLE orders ADD COLUMN dining TEXT CHECK (dining IN ('here', 'takeaway'))");
@@ -57,13 +59,44 @@ const orderColumns = db.prepare('PRAGMA table_info(orders)').all();
 for (const column of ['paid_at', 'delivered_at']) {
   if (!orderColumns.some(field => field.name === column)) db.exec('ALTER TABLE orders ADD COLUMN ' + column + ' INTEGER');
 }
+if (!orderColumns.some(field => field.name === 'source')) {
+  db.exec("ALTER TABLE orders ADD COLUMN source TEXT CHECK (source IN ('manual', 'kiosk'))");
+}
+for (const column of ['customer_cpf', 'customer_phone']) {
+  if (!orderColumns.some(field => field.name === column)) db.exec('ALTER TABLE orders ADD COLUMN ' + column + ' TEXT');
+}
 
 const latest = id => db.prepare('SELECT * FROM attempts WHERE order_id=? ORDER BY rowid DESC LIMIT 1').get(id);
 const findOrder = id => db.prepare('SELECT * FROM orders WHERE id=?').get(id);
 const pending = () => db.prepare("SELECT * FROM attempts WHERE status IN ('pending','canceling') ORDER BY next_at LIMIT 1").get();
 const unavailable = id => db.prepare('SELECT 1 FROM unavailable_products WHERE id=?').get(id);
+const productImages = new Set(defaultProducts.map(product => product.image));
+const maxPhotoBytes = 2 * 1024 * 1024;
+const photoIdPattern = /^upload-[0-9a-f-]{36}$/;
+function decodeProductPhoto(value) {
+  const match = typeof value === 'string' && value.match(/^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/]+={0,2})$/);
+  requireInput(match, 'Escolha uma foto JPEG, PNG ou WebP.');
+  const [, mime, encoded] = match;
+  const bytes = Buffer.from(encoded, 'base64');
+  requireInput(bytes.length <= maxPhotoBytes, 'A foto deve ter até 2 MB.', 413);
+  const signature = mime === 'image/jpeg' ? bytes.subarray(0, 3).equals(Buffer.from([255, 216, 255]))
+    : mime === 'image/png' ? bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+    : bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP';
+  requireInput(signature && bytes.toString('base64') === encoded, 'Arquivo de imagem inválido.');
+  return { id: 'upload-' + randomUUID(), mime, bytes };
+}
+function currentProducts() {
+  const products = new Map(defaultProducts.map(product => [product.id, product]));
+  for (const row of db.prepare('SELECT id, product FROM product_changes ORDER BY rowid').all()) {
+    if (row.product === null) products.delete(row.id);
+    else products.set(row.id, JSON.parse(row.product));
+  }
+  return products;
+}
 function checkAvailability(lines) {
-  const missing = lines.filter(line => unavailable(line.id) || (line.nutella && unavailable('nutella')));
+  const catalog = currentProducts();
+  const missing = lines.filter(line => !catalog.has(line.id) || unavailable(line.id) ||
+    (line.nutella && (!catalog.has('nutella') || unavailable('nutella'))));
   requireInput(!missing.length, 'Indisponível no momento: ' + missing.map(line => line.name).join(', '), 409);
 }
 const publicOrder = row => {
@@ -71,6 +104,7 @@ const publicOrder = row => {
   return {
     id: row.id, customer: row.customer, dining: row.dining, items: JSON.parse(row.items), cents: row.cents,
     createdAt: row.created_at,
+    source: row.source ?? (attempt.method === 'cash' ? 'manual' : null),
     paidAt: row.paid_at ?? (attempt.status === 'paid' ? Math.max(row.created_at, attempt.next_at - 3000) : null),
     deliveredAt: row.delivered_at,
     preparation: row.preparation, payment: { requestId: attempt.request_id, method: attempt.method, status: attempt.status,
@@ -92,18 +126,20 @@ function addAttempt(orderId, requestId, method) {
     VALUES (?, ?, ?, ?, 'queued', ?, ?)`).run(randomUUID(), orderId, requestId, method, timestamp, timestamp);
 }
 
-function checkout({ requestId, customer, items, method, dining = null }, manual = false) {
+function checkout({ requestId, customer, items, method, dining = null, cpf = '', phone = '' }, manual = false) {
   const cash = manual && method === 'cash';
   requireInput(uuid(requestId) && (isMethod(method) || cash), 'Confira a forma de pagamento.');
   const previous = db.prepare('SELECT order_id FROM attempts WHERE request_id=?').get(requestId);
   if (previous) return publicOrder(findOrder(previous.order_id));
+  const contact = manual ? validateContact(cpf, phone) : { cpf: null, phone: null };
   requireInput(dining === null || dining === 'here' || dining === 'takeaway', 'Confira onde vai consumir.');
   const name = typeof customer === 'string' ? customer.trim().replace(/\s+/g, ' ') : '';
   requireInput(name.length > 0 && name.length <= 60, 'Informe um nome de até 60 caracteres.');
   requireInput(Array.isArray(items) && items.length > 0 && items.length <= 60, 'Confira o carrinho.');
   const used = new Set();
+  const products = currentProducts();
   const lines = items.map(line => {
-    const product = products.find(product => product.id === line?.id);
+    const product = products.get(line?.id);
     requireInput(product && Number.isInteger(line.quantity) &&
       line.quantity >= 1 && line.quantity <= 20, 'Produto ou quantidade inválida.');
     const { nutella = false, drink = null, without = [] } = line;
@@ -123,8 +159,9 @@ function checkout({ requestId, customer, items, method, dining = null }, manual 
   db.exec('BEGIN IMMEDIATE');
   try {
     checkAvailability(lines);
-    db.prepare('INSERT INTO orders (id, customer, items, cents, created_at, dining) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(requestId, name, JSON.stringify(lines), total, Date.now(), dining);
+    db.prepare(`INSERT INTO orders (id, customer, items, cents, created_at, dining, source, customer_cpf, customer_phone)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(requestId, name, JSON.stringify(lines), total, Date.now(), dining, manual ? 'manual' : 'kiosk', contact.cpf, contact.phone);
     if (cash) {
       const now = Date.now();
       db.prepare("INSERT INTO attempts (id, order_id, request_id, method, status, next_at, created_at) VALUES (?, ?, ?, 'cash', 'paid', ?, ?)")
@@ -139,6 +176,15 @@ function checkout({ requestId, customer, items, method, dining = null }, manual 
   logPayment(cash ? 'cash_received' : 'attempt_queued', latest(requestId));
   schedule();
   return publicOrder(findOrder(requestId));
+}
+function validateContact(cpf, phone) {
+  requireInput(typeof cpf === 'string' && /^[\d.\s-]*$/.test(cpf) && typeof phone === 'string' &&
+    /^[\d()\s-]*$/.test(phone), 'Confira o CPF e o telefone.');
+  const cpfDigits = cpf.replace(/\D/g, '');
+  const phoneDigits = phone.replace(/\D/g, '');
+  requireInput(!cpf.trim() || cpfDigits.length === 11, 'Informe um CPF com 11 dígitos.');
+  requireInput(!phone.trim() || [10, 11].includes(phoneDigits.length), 'Informe o telefone com DDD.');
+  return { cpf: cpfDigits || null, phone: phoneDigits || null };
 }
 
 // Both polling and a future webhook can reconcile the same authoritative order response.
@@ -269,12 +315,12 @@ function schedule() {
   }, Math.max(0, attempt.next_at - Date.now(), providerReadyAt - Date.now()));
 }
 
-async function jsonBody(req) {
+async function jsonBody(req, maxLength = 8192) {
   requireInput(req.headers['content-type']?.startsWith('application/json'), 'Envie JSON.', 415);
   let input = '';
   for await (const chunk of req) {
     input += chunk;
-    requireInput(input.length <= 8192, 'Requisição grande demais.', 413);
+    requireInput(input.length <= maxLength, 'Requisição grande demais.', 413);
   }
   try { return JSON.parse(input) ?? {}; } catch { throw new HttpError(400, 'JSON inválido.'); }
 }
@@ -306,7 +352,7 @@ createServer(async (req, res) => {
       return res.writeHead(200, {
         'Content-Type': type.startsWith('text/') ? type + '; charset=utf-8' : type,
         'Cache-Control': 'no-store',
-        'Content-Security-Policy': "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors " +
+        'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors " +
           (path === '/admin' && url.searchParams.has('novo') ? "'self'" : "'none'"),
         'X-Content-Type-Options': 'nosniff'
       }).end(readFileSync(new URL('./public/' + name, import.meta.url)));
@@ -320,15 +366,54 @@ createServer(async (req, res) => {
         WHERE preparation IS NOT NULL
         GROUP BY product_id ORDER BY quantity DESC, product_id
       `).all().map(row => row.product_id);
-      const catalog = products.map(product => ({ ...product, available: !excluded.has(product.id) }));
+      const catalog = [...currentProducts().values()].map(product => ({ ...product, available: !excluded.has(product.id) }));
       const eligible = new Set(catalog.filter(product => product.available && product.category !== 'test').map(product => product.id));
       const bestSellers = popular.filter(id => eligible.has(id)).slice(0, 6);
       return send(res, 200, { products: catalog, bestSellers, mode });
     }
+    if (req.method === 'GET' && path.startsWith('/photos/')) {
+      const id = path.slice('/photos/'.length);
+      const photo = photoIdPattern.test(id) && db.prepare('SELECT mime, bytes FROM product_photos WHERE id=?').get(id);
+      requireInput(photo, 'Foto não encontrada.', 404);
+      return res.writeHead(200, { 'Content-Type': photo.mime, 'X-Content-Type-Options': 'nosniff' }).end(photo.bytes);
+    }
     const stock = path.match(/^\/api\/admin\/products\/([a-z0-9-]+)$/);
+    if ((req.method === 'POST' && path === '/api/admin/products') || (req.method === 'PUT' && stock)) {
+      const body = await jsonBody(req, Math.ceil(maxPhotoBytes / 3) * 4 + 8192);
+      const previous = stock ? currentProducts().get(stock[1]) : null;
+      requireInput(!stock || previous, 'Produto não encontrado.', 404);
+      const { name, description, cents, category, image, removableIngredients, photo } = body;
+      requireInput(typeof name === 'string' && name.trim().length > 0 && name.trim().length <= 80 &&
+        typeof description === 'string' && description.length <= 400 &&
+        Number.isSafeInteger(cents) && cents >= 1 && cents <= 999999 && Object.hasOwn(categories, category) &&
+        (productImages.has(image) || (image === previous?.image && photoIdPattern.test(image))) &&
+        Array.isArray(removableIngredients) && removableIngredients.length <= 16 &&
+        removableIngredients.every(ingredient => typeof ingredient === 'string' && ingredient.trim().length > 0 && ingredient.length <= 60),
+      'Confira os dados do produto.');
+      requireInput(previous?.id !== 'nutella' || cents === 400, 'O adicional de Nutella custa R$ 4,00.');
+      const upload = photo == null ? null : decodeProductPhoto(photo);
+      const product = { id: previous?.id ?? randomUUID(), name: name.trim(), description: description.trim(), cents, category, image: upload?.id ?? image,
+        removableIngredients: [...new Set(removableIngredients.map(ingredient => ingredient.trim()))] };
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        if (upload) db.prepare('INSERT INTO product_photos (id, mime, bytes) VALUES (?, ?, ?)').run(upload.id, upload.mime, upload.bytes);
+        db.prepare('INSERT OR REPLACE INTO product_changes (id, product) VALUES (?, ?)').run(product.id, JSON.stringify(product));
+        db.exec('COMMIT');
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+      return send(res, 200, product);
+    }
+    if (req.method === 'DELETE' && stock) {
+      const id = stock[1];
+      requireInput(currentProducts().has(id), 'Produto não encontrado.', 404);
+      db.prepare('INSERT OR REPLACE INTO product_changes (id, product) VALUES (?, NULL)').run(id);
+      return send(res, 200, { id });
+    }
     if (req.method === 'POST' && stock) {
       const id = stock[1];
-      requireInput(products.some(product => product.id === id), 'Produto não encontrado.', 404);
+      requireInput(currentProducts().has(id), 'Produto não encontrado.', 404);
       const { available } = await jsonBody(req);
       requireInput(typeof available === 'boolean', 'Informe a disponibilidade.');
       if (available) db.prepare('DELETE FROM unavailable_products WHERE id=?').run(id);
@@ -351,6 +436,18 @@ createServer(async (req, res) => {
       const orders = db.prepare('SELECT * FROM orders WHERE created_at>=? AND created_at<? ORDER BY created_at DESC')
         .all(start, end).map(publicOrder);
       return send(res, 200, { orders });
+    }
+    const contactRoute = path.match(/^\/api\/admin\/orders\/([0-9a-f-]{36})\/contact$/i);
+    if (contactRoute && ['GET', 'POST'].includes(req.method)) {
+      const row = findOrder(contactRoute[1]);
+      requireInput(row && (row.source === 'manual' || latest(row.id).method === 'cash'), 'Pedido manual não encontrado.', 404);
+      if (req.method === 'POST') {
+        const { cpf = '', phone = '' } = await jsonBody(req);
+        const contact = validateContact(cpf, phone);
+        db.prepare('UPDATE orders SET customer_cpf=?, customer_phone=? WHERE id=?').run(contact.cpf, contact.phone, row.id);
+        return send(res, 200, contact);
+      }
+      return send(res, 200, { cpf: row.customer_cpf, phone: row.customer_phone });
     }
     if (req.method === 'POST' && ['/api/orders', '/api/admin/orders'].includes(path)) {
       return send(res, 200, checkout(await jsonBody(req), path === '/api/admin/orders'));
