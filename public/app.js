@@ -8,6 +8,13 @@ const manual = location.pathname === '/admin' && new URLSearchParams(location.se
 const admin = location.pathname === '/admin' && !manual;
 const currency = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' });
 const money = cents => currency.format(cents / 100);
+function newRequestId() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
+}
 const methods = { pix: 'Pix', credit: 'Crédito', debit: 'Débito', cash: 'Dinheiro' };
 const diningLabels = { here: 'Comer aqui', takeaway: 'Para levar' };
 const labels = {
@@ -47,6 +54,7 @@ let adminTab = 'preparing';
 let adminPage = 0;
 let adminOrders = [];
 let paymentQueue = [];
+let adminLanUrl = null;
 let stockFilter = 'all';
 let customer = '';
 let customerContact = { cpf: '', phone: '' };
@@ -64,6 +72,7 @@ async function api(path, body, method = 'POST') {
   });
   const data = await response.json();
   if (!response.ok) {
+    if (response.status === 401 && (admin || manual)) window.top.location.href = '/admin';
     const error = new Error(data.error);
     error.status = response.status;
     throw error;
@@ -375,7 +384,7 @@ function itemContent(item) {
     ${markers ? `<span class="item-modification" title="${escapeHtml(details)}">${markers}</span>` : ''}`;
 }
 const itemText = item => `<li>${itemContent(item)}</li>`;
-const checkedItems = admin ? new Set(JSON.parse(localStorage.getItem('fof-prepared-items') || '[]')) : new Set();
+let checkedItems = new Set();
 function queueItem(order, item, index) {
   if (adminTab !== 'preparing') return itemText(item);
   const key = `${order.id}:${index}`;
@@ -485,6 +494,7 @@ function showAdmin() {
     <button class="new-manual-order" data-manual="new">+ Pedido manual</button>
     <nav class="category-nav" aria-label="Painel">${Object.entries(tabs).map(([id, label]) =>
       `<button data-admin-tab="${id}" aria-pressed="${adminTab === id}">${label}</button>`).join('')}</nav>
+    ${adminLanUrl ? `<span class="admin-lan-address">No celular: <a href="${escapeHtml(adminLanUrl)}">${escapeHtml(adminLanUrl.replace('http://', ''))}</a></span>` : ''}
     ${['preparing', 'delivered'].includes(adminTab) && pages > 1 ? `<div class="pagination">
       <button data-page="-1" aria-label="Página anterior" ${adminPage ? '' : 'disabled'}>‹</button>
       <span>${adminPage + 1} / ${pages}</span>
@@ -606,12 +616,16 @@ async function refreshAdmin() {
   try {
     const [data] = await Promise.all([api('/api/admin/orders'), readCatalog()]);
     setMode(data.mode);
-    const current = JSON.stringify([localDay(new Date()), data.orders, data.paymentQueue, products]);
+    document.querySelector('#admin-logout').hidden = !data.authEnabled;
+    const addressChanged = adminLanUrl !== (data.adminLanUrl ?? null);
+    const current = JSON.stringify([localDay(new Date()), data.orders, data.paymentQueue, data.preparedItems, products, data.adminLanUrl]);
     if (snapshot !== current && !inFlight && !document.querySelector('dialog[open]')) {
       snapshot = current;
       adminOrders = data.orders;
       paymentQueue = data.paymentQueue ?? [];
-      if (adminTab !== 'history') showAdmin();
+      checkedItems = new Set(data.preparedItems ?? []);
+      adminLanUrl = data.adminLanUrl ?? null;
+      if (adminTab !== 'history' || addressChanged) showAdmin();
     }
   } catch {
     message('Não foi possível atualizar a fila. Tentaremos novamente.');
@@ -695,12 +709,12 @@ app.addEventListener('submit', event => {
     showStep('pay');
   } else if (form.id === 'checkout' && selected) {
     runAction(event.submitter, () => submitCheckout(saved(checkoutKey) || {
-      requestId: crypto.randomUUID(), customer, dining, method: selected, ...(manual && customerContact),
+      requestId: newRequestId(), customer, dining, method: selected, ...(manual && customerContact),
       items: [...cart].map(([key, quantity]) => ({ ...JSON.parse(key), quantity }))
     }));
   } else if (form.id === 'retry' && selected) {
     runAction(event.submitter, async () => {
-      const key = saved(retryKey) || { requestId: crypto.randomUUID(), method: selected };
+      const key = saved(retryKey) || { requestId: newRequestId(), method: selected };
       sessionStorage.setItem(retryKey, JSON.stringify(key));
       try {
         updateOrder(await api('/api/orders/' + order.id + '/retry', key));
@@ -763,10 +777,14 @@ app.addEventListener('click', async event => {
   if (button.hasAttribute('data-keyboard-key')) return typeCustomerKey(button.dataset.keyboardKey);
   if (button.dataset.checkItem) {
     const key = button.dataset.checkItem;
-    if (!checkedItems.delete(key)) checkedItems.add(key);
-    button.setAttribute('aria-pressed', String(checkedItems.has(key)));
-    localStorage.setItem('fof-prepared-items', JSON.stringify([...checkedItems]));
-    return;
+    const [orderId, index] = key.split(':');
+    await runAction(button, async () => {
+      const { checked } = await api(`/api/admin/orders/${orderId}/items/${index}`, { checked: !checkedItems.has(key) });
+      if (checked) checkedItems.add(key);
+      else checkedItems.delete(key);
+      button.setAttribute('aria-pressed', String(checked));
+    });
+    return refreshAdmin();
   }
   if (button.dataset.category) {
     category = button.dataset.category;
@@ -789,7 +807,7 @@ app.addEventListener('click', async event => {
   if (button.dataset.manual) {
     const modal = document.querySelector('#manual-order');
     const id = button.dataset.manual;
-    const params = new URLSearchParams({ novo: '', sessao: crypto.randomUUID() });
+    const params = new URLSearchParams({ novo: '', sessao: newRequestId() });
     if (id !== 'new') params.set('pedido', id);
     modal.querySelector('iframe').src = '/admin?' + params;
     modal.showModal();

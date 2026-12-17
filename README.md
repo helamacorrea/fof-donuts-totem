@@ -22,7 +22,7 @@ O totem tem abas para xis, hambúrgueres, donuts, batatas, bebidas e o item fict
 
 O terminal virtual pode ser usado antes da chegada da maquininha. As duas configurações têm bancos SQLite separados na pasta `data/`. Se o servidor reiniciar, ele retoma as cobranças pendentes do modo ativo. Uma cobrança em conferência bloqueia uma nova tentativa até que o resultado seja verificado.
 
-Esta versão escuta somente em `127.0.0.1` e o painel interno está disponível a quem tiver acesso a esse computador. A implantação para a loja terá de definir autenticação e acesso da equipe e configurar a Point física. A função `applyProviderOrder` concentra a atualização de pagamento para a futura integração de webhooks.
+Por padrão, o servidor escuta apenas em `127.0.0.1`. Para acessar o painel de outro dispositivo no mesmo Wi-Fi, configure `HOST=0.0.0.0` e uma `ADMIN_PASSWORD` exclusiva de pelo menos 12 caracteres no `.env`. Reinicie o servidor e abra `http://IP-DO-COMPUTADOR:3000/admin`, ajustando a porta à sua configuração. O acesso usa HTTP e é destinado a uma rede local confiável. A implantação ainda precisa configurar a Point física. A função `applyProviderOrder` concentra a atualização de pagamento para a futura integração de webhooks.
 
 [Criar aplicação Point](https://www.mercadopago.com.br/developers/pt/docs/mp-point/create-application) · [Testar com terminal virtual](https://www.mercadopago.com.br/developers/pt/docs/mp-point/integration-test)
 

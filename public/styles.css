@@ -250,14 +250,15 @@ input[type=radio] { accent-color: var(--pink); }
 .food-x-frango, .food-fof-burger { --x: 66.67%; }
 .food-x-bacon, .food-bacon-burger { --x: 100%; }
 .food-burger, .food-chicken-burger, .food-fof-burger, .food-bacon-burger { --y: 83%; }
-:is(.food-fries, .food-cola-can, .food-water, .food-juice, .food-cola-bottle, .food-spread) {
+:is(.food-fries, .food-cola-can, .food-water, .food-juice, .food-cola-bottle) {
   background-image: url('/sides.jpg');
   background-size: 300% 220%;
   --y: 3%;
 }
 .food-cola-can, .food-cola-bottle { --x: 50%; }
-.food-water, .food-spread { --x: 100%; }
-.food-juice, .food-cola-bottle, .food-spread { --y: 97%; }
+.food-water { --x: 100%; }
+.food-juice, .food-cola-bottle { --y: 97%; }
+.food-spread { background: #f3dbc0 url('/nutella.jpg') center / cover no-repeat; }
 :is(.food-chocolate, .food-rosa, .food-ouro-branco, .food-oreo, .food-charge, .food-fini,
     .food-pacoca, .food-mms, .food-ovomaltine, .food-kiwi, .food-morango-moreno, .food-blend,
     .food-donut-do-amor, .food-banoffe, .food-maracuja) {
@@ -276,6 +277,8 @@ input[type=radio] { accent-color: var(--pink); }
 .admin-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; margin-bottom: 8px; }
 .admin-toolbar h1 { font-size: 1.35rem; margin: 0; }
 .admin-toolbar button { min-height: 34px; }
+.admin-lan-address { font-size: .9rem; color: var(--plum); }
+.admin-lan-address a { font-weight: 800; overflow-wrap: anywhere; }
 .pagination { margin-left: auto; display: flex; align-items: center; gap: 7px; }
 .pagination button { min-width: 34px; border: 1px solid var(--line); border-radius: 8px; background: white; }
 .order-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; }
@@ -322,6 +325,8 @@ input[type=radio] { accent-color: var(--pink); }
 #order-details form[data-contact-order] p { margin: 0; }
 #order-details form[data-contact-order] label { display: grid; gap: 4px; }
 input[name="phone"] { width: 100%; min-height: 46px; border: 1px solid var(--line); border-radius: 10px; padding: 10px; }
+input[type="password"] { width: 100%; min-height: 46px; border: 1px solid var(--line); border-radius: 10px; padding: 10px; font: inherit; }
+#admin-logout[hidden] { display: none; }
 .stock-toolbar { display: flex; align-items: center; gap: 10px; margin: 16px 0 12px; }
 .stock-toolbar select { padding: 8px; font: inherit; }
 .stock-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 7px; }
@@ -381,8 +386,16 @@ input[name="phone"] { width: 100%; min-height: 46px; border: 1px solid var(--lin
   .kiosk-sidebar button .food-image { width: 46px; margin: auto; }
 }
 @media (max-width: 480px) {
-  .customer-kiosk .kiosk { grid-template-columns: 91px minmax(0, 1fr); }
-  .kiosk .products { grid-template-columns: 1fr; }
+  .customer-kiosk main { padding-inline: 8px; }
+  .customer-kiosk .kiosk { grid-template-columns: 76px minmax(0, 1fr); gap: 7px; }
+  .kiosk .products { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+  .kiosk .product-detail { padding: 7px; }
+  .kiosk .product h2 { overflow-wrap: anywhere; }
+  .kiosk .product p { font-size: .75rem; }
+  .kiosk .product-stepper { gap: 3px; }
+  .kiosk .product-stepper button { min-width: 30px; min-height: 44px; padding-inline: 3px; }
+  .kiosk-sidebar button { padding-inline: 3px; min-height: 55px; font-size: .67rem; }
+  .kiosk-sidebar button .food-image { width: 37px; }
 }
 
 .store-admin { background: #fff8ee; color: #2b1720; }

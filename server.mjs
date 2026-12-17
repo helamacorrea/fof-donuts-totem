@@ -1,11 +1,83 @@
 import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { networkInterfaces } from 'node:os';
 import { methods, mercadoPago, ProviderError } from './payments.mjs';
 import { products as defaultProducts, categories, priceCart, isDonut, isSoftDrink, ingredients, softDrinks } from './public/catalog.mjs';
 
 const mode = process.env.PAYMENT_MODE || 'mock';
+const bindHost = process.env.HOST || '127.0.0.1';
+const lanAddress = /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/;
+function adminLanUrl(socket) {
+  if (bindHost === '127.0.0.1') return null;
+  const address = socket.localAddress?.replace(/^::ffff:/, '');
+  const interfaces = Object.entries(networkInterfaces()).sort(([a], [b]) =>
+    Number(/wi-?fi|wlan/i.test(b)) - Number(/wi-?fi|wlan/i.test(a)));
+  const candidate = address && lanAddress.test(address) ? address : interfaces
+    .filter(([name]) => !/virtual|vethernet|wsl|docker|loopback/i.test(name))
+    .flatMap(([, entries]) => entries ?? [])
+    .find(entry => entry.family === 'IPv4' && !entry.internal && lanAddress.test(entry.address))?.address;
+  return candidate ? `http://${candidate}:${socket.localPort}/admin` : null;
+}
+const adminPassword = process.env.ADMIN_PASSWORD || '';
+if (bindHost !== '127.0.0.1' && adminPassword.length < 12) {
+  throw new Error('Configure ADMIN_PASSWORD com pelo menos 12 caracteres antes de habilitar a rede local.');
+}
+const passwordHash = value => createHash('sha256').update(value).digest();
+const configuredPassword = passwordHash(adminPassword);
+const adminSessions = new Map();
+const loginAttempts = new Map();
+const sessionSeconds = 8 * 60 * 60;
+const sessionCookie = 'fof_admin';
+function adminSession(req) {
+  const token = (req.headers.cookie ?? '').match(/(?:^|;\s*)fof_admin=([a-f0-9]{64})(?:;|$)/)?.[1];
+  return { token, valid: token && adminSessions.get(token) > Date.now() };
+}
+function cleanAuthState() {
+  const now = Date.now();
+  for (const [token, expiry] of adminSessions) if (expiry <= now) adminSessions.delete(token);
+  for (const [ip, entry] of loginAttempts) if (entry.until <= now) loginAttempts.delete(ip);
+}
+function loginPage(res, status = 200, message = '') {
+  return res.writeHead(status, {
+    'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
+    'Content-Security-Policy': "default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'"
+  }).end(`<!doctype html><html lang="pt-BR"><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1"><title>Painel Fof Donuts</title>
+    <link rel="stylesheet" href="/styles.css"><main><section class="stage"><h1>Painel da loja</h1>
+    ${message ? `<p role="alert">${message}</p>` : ''}
+    <form method="post" action="/admin/login"><label for="password">Senha do painel</label>
+    <input id="password" type="password" name="password" autocomplete="current-password" maxlength="128" required autofocus>
+    <button class="primary">Entrar</button></form></section></main></html>`);
+}
+async function login(req, res, ip) {
+  cleanAuthState();
+  if (!adminPassword) return res.writeHead(303, { Location: '/admin' }).end();
+  const entry = loginAttempts.get(ip) ?? { count: 0, until: Date.now() + 60_000 };
+  if (entry.count >= 5) return loginPage(res, 429, 'Muitas tentativas. Aguarde um minuto.');
+  const origin = req.headers.origin;
+  if (origin && origin !== 'http://' + req.headers.host) return loginPage(res, 403);
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > 1024) return loginPage(res, 413);
+    chunks.push(chunk);
+  }
+  const password = new URLSearchParams(Buffer.concat(chunks).toString()).get('password') ?? '';
+  if (!timingSafeEqual(configuredPassword, passwordHash(password))) {
+    loginAttempts.set(ip, { ...entry, count: entry.count + 1 });
+    return loginPage(res, 401, 'Senha incorreta.');
+  }
+  loginAttempts.delete(ip);
+  const token = randomBytes(32).toString('hex');
+  adminSessions.set(token, Date.now() + sessionSeconds * 1000);
+  return res.writeHead(303, {
+    Location: '/admin', 'Cache-Control': 'no-store',
+    'Set-Cookie': `${sessionCookie}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${sessionSeconds}`
+  }).end();
+}
 const terminal = process.env.MP_TERMINAL_ID || 'NEWLAND_N950__SBX0000001';
 if (!['mock', 'sandbox'].includes(mode)) throw new Error('Use PAYMENT_MODE=mock ou sandbox.');
 if (mode === 'sandbox' && !/^[A-Z0-9_]+__SBX0000001$/.test(terminal)) {
@@ -51,6 +123,10 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS unavailable_products (id TEXT PRIMARY KEY);
   CREATE TABLE IF NOT EXISTS product_changes (id TEXT PRIMARY KEY, product TEXT);
   CREATE TABLE IF NOT EXISTS product_photos (id TEXT PRIMARY KEY, mime TEXT NOT NULL, bytes BLOB NOT NULL);
+  CREATE TABLE IF NOT EXISTS prepared_items (
+    order_id TEXT NOT NULL REFERENCES orders(id), item_index INTEGER NOT NULL,
+    PRIMARY KEY (order_id, item_index)
+  );
 `);
 if (!db.prepare('PRAGMA table_info(orders)').all().some(column => column.name === 'dining')) {
   db.exec("ALTER TABLE orders ADD COLUMN dining TEXT CHECK (dining IN ('here', 'takeaway'))");
@@ -334,6 +410,7 @@ const files = {
   '/donut-menu.jpg': ['donut-menu.jpg', 'image/jpeg'],
   '/sandwiches.jpg': ['sandwiches.jpg', 'image/jpeg'],
   '/sides.jpg': ['sides.jpg', 'image/jpeg'],
+  '/nutella.jpg': ['nutella.jpg', 'image/jpeg'],
   '/welcome.png': ['welcome.png', 'image/png'],
   '/styles.css': ['styles.css', 'text/css']
 };
@@ -347,6 +424,21 @@ createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://localhost');
     const path = url.pathname;
+    const ip = (req.socket.remoteAddress ?? '').replace(/^::ffff:/, '');
+    const local = ip === '::1' || ip.startsWith('127.');
+    const onLan = lanAddress.test(ip);
+    if (!local && !onLan) return send(res, 403, { error: 'Acesso restrito à rede local.' });
+    if (path === '/admin/login' && req.method === 'POST') return await login(req, res, ip);
+    const session = adminSession(req);
+    const administrative = path === '/admin' || path.startsWith('/api/admin/') || /\/prepare$/.test(path);
+    if ((administrative || (!local && path.startsWith('/api/'))) && !session.valid && (adminPassword || !local)) {
+      if (path === '/admin') return loginPage(res);
+      return send(res, 401, { error: 'Entre no painel para continuar.' });
+    }
+    if (path === '/admin/logout' && req.method === 'POST') {
+      if (session.valid) adminSessions.delete(session.token);
+      return res.writeHead(303, { Location: '/admin', 'Set-Cookie': `${sessionCookie}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0` }).end();
+    }
     if (req.method === 'GET' && Object.hasOwn(files, path)) {
       const [name, type] = files[path];
       return res.writeHead(200, {
@@ -427,7 +519,23 @@ createServer(async (req, res) => {
         WHERE attempts.status IN ('queued','pending','canceling','review')
         ORDER BY attempts.status='queued', attempts.rowid
       `).all();
-      return send(res, 200, { orders: list.map(publicOrder), paymentQueue: paymentQueue.map(publicOrder), mode });
+      const preparedItems = db.prepare(`
+        SELECT order_id, item_index FROM prepared_items JOIN orders ON orders.id=prepared_items.order_id
+        WHERE orders.preparation IN ('preparing','ready') ORDER BY order_id, item_index
+      `).all().map(item => item.order_id + ':' + item.item_index);
+      return send(res, 200, { orders: list.map(publicOrder), paymentQueue: paymentQueue.map(publicOrder), preparedItems,
+        mode, authEnabled: !!adminPassword, adminLanUrl: adminLanUrl(req.socket) });
+    }
+    const preparationItem = path.match(/^\/api\/admin\/orders\/([0-9a-f-]{36})\/items\/(\d+)$/i);
+    if (req.method === 'POST' && preparationItem) {
+      const [, id, index] = preparationItem;
+      const { checked } = await jsonBody(req);
+      const order = findOrder(id);
+      requireInput(order && ['preparing', 'ready'].includes(order.preparation), 'Pedido fora da fila de preparo.', 409);
+      requireInput(typeof checked === 'boolean' && Number(index) < JSON.parse(order.items).length, 'Item inválido.');
+      if (checked) db.prepare('INSERT OR IGNORE INTO prepared_items VALUES (?, ?)').run(id, Number(index));
+      else db.prepare('DELETE FROM prepared_items WHERE order_id=? AND item_index=?').run(id, Number(index));
+      return send(res, 200, { checked });
     }
     if (req.method === 'GET' && path === '/api/admin/history') {
       const start = Number(url.searchParams.get('from') ?? 0);
@@ -517,7 +625,7 @@ createServer(async (req, res) => {
     console.error('Falha interna:', error.code ?? error.name);
     return send(res, 500, { error: 'Falha interna. O pedido pode ser retomado nesta tela.' });
   }
-}).listen(Number(process.env.PORT || 3000), '127.0.0.1', () => {
+}).listen(Number(process.env.PORT || 3000), bindHost, () => {
   console.log('Totem Fof Donuts disponível em http://localhost:' + (process.env.PORT || 3000) + ' (' + mode + ')');
   schedule();
 });
