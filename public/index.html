@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Fof Donuts</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="header">
+    <a class="brand" href="/" aria-label="Fof Donuts — início"><img src="/fof-logo.png" alt="Fof Donuts"></a>
+    <nav><span id="mode"></span><a id="nav" href="/admin">Painel da loja</a>
+      <div id="admin-font-controls" role="group" aria-label="Tamanho do texto" hidden>
+        <button type="button" data-font-step="-1" aria-label="Diminuir texto">−</button>
+        <button type="button" data-font-step="1" aria-label="Aumentar texto">+</button>
+      </div>
+    </nav>
+  </header>
+  <main id="app"><p>Carregando…</p></main>
+  <dialog id="manual-order" aria-labelledby="manual-title">
+    <div class="manual-toolbar"><h2 id="manual-title">Pedido manual</h2>
+      <form method="dialog"><button class="secondary">Fechar</button></form></div>
+    <iframe title="Montagem e pagamento do pedido"></iframe>
+  </dialog>
+  <p id="notice" role="status" class="notice" hidden></p>
+</body>
+</html>

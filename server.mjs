@@ -1,0 +1,426 @@
+import { createServer } from 'node:http';
+import { DatabaseSync } from 'node:sqlite';
+import { randomUUID } from 'node:crypto';
+import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { methods, mercadoPago, ProviderError } from './payments.mjs';
+import { products, priceCart, isDonut, isSoftDrink, ingredients, softDrinks } from './public/catalog.mjs';
+
+const mode = process.env.PAYMENT_MODE || 'mock';
+const terminal = process.env.MP_TERMINAL_ID || 'NEWLAND_N950__SBX0000001';
+if (!['mock', 'sandbox'].includes(mode)) throw new Error('Use PAYMENT_MODE=mock ou sandbox.');
+if (mode === 'sandbox' && !/^[A-Z0-9_]+__SBX0000001$/.test(terminal)) {
+  throw new Error('Esta versão usa apenas o terminal virtual do Mercado Pago.');
+}
+const provider = mode === 'sandbox' ? mercadoPago(process.env.MP_ACCESS_TOKEN, logPayment) : null;
+
+mkdirSync('data', { recursive: true });
+let logUnavailable = false;
+function logPayment(event, attempt, fields = {}) {
+  const entry = {
+    timestamp: new Date().toISOString(), event, orderId: attempt.order_id,
+    attemptId: attempt.id, providerOrderId: attempt.provider_id ?? undefined,
+    paymentMethod: attempt.method, ...fields
+  };
+  const line = JSON.stringify(entry);
+  try {
+    appendFileSync('data/' + mode + '-payments.jsonl', line + '\n');
+    logUnavailable = false;
+  } catch {
+    if (!logUnavailable) console.warn('Registro de pagamentos indisponível em disco. Usando stderr.');
+    logUnavailable = true;
+    console.warn(line);
+  }
+}
+const db = new DatabaseSync('data/' + mode + '.sqlite');
+db.exec(`
+  PRAGMA journal_mode = WAL;
+  PRAGMA foreign_keys = ON;
+  CREATE TABLE IF NOT EXISTS orders (
+    id TEXT PRIMARY KEY, customer TEXT NOT NULL, items TEXT NOT NULL, cents INTEGER NOT NULL,
+    preparation TEXT CHECK (preparation IN ('preparing', 'ready', 'delivered')),
+    created_at INTEGER NOT NULL, dining TEXT CHECK (dining IN ('here', 'takeaway'))
+  );
+  CREATE TABLE IF NOT EXISTS attempts (
+    id TEXT PRIMARY KEY, order_id TEXT NOT NULL REFERENCES orders(id), request_id TEXT NOT NULL UNIQUE,
+    method TEXT NOT NULL, status TEXT NOT NULL, provider_id TEXT UNIQUE, provider_status TEXT,
+    next_at INTEGER NOT NULL, failures INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
+    cancel_key TEXT, cancel_requested INTEGER NOT NULL DEFAULT 0, simulation TEXT
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS one_open_payment ON attempts ((1))
+    WHERE status IN ('pending', 'canceling', 'review');
+  CREATE TABLE IF NOT EXISTS unavailable_products (id TEXT PRIMARY KEY);
+`);
+if (!db.prepare('PRAGMA table_info(orders)').all().some(column => column.name === 'dining')) {
+  db.exec("ALTER TABLE orders ADD COLUMN dining TEXT CHECK (dining IN ('here', 'takeaway'))");
+}
+const orderColumns = db.prepare('PRAGMA table_info(orders)').all();
+for (const column of ['paid_at', 'delivered_at']) {
+  if (!orderColumns.some(field => field.name === column)) db.exec('ALTER TABLE orders ADD COLUMN ' + column + ' INTEGER');
+}
+
+const latest = id => db.prepare('SELECT * FROM attempts WHERE order_id=? ORDER BY rowid DESC LIMIT 1').get(id);
+const findOrder = id => db.prepare('SELECT * FROM orders WHERE id=?').get(id);
+const pending = () => db.prepare("SELECT * FROM attempts WHERE status IN ('pending','canceling') ORDER BY next_at LIMIT 1").get();
+const unavailable = id => db.prepare('SELECT 1 FROM unavailable_products WHERE id=?').get(id);
+function checkAvailability(lines) {
+  const missing = lines.filter(line => unavailable(line.id) || (line.nutella && unavailable('nutella')));
+  requireInput(!missing.length, 'Indisponível no momento: ' + missing.map(line => line.name).join(', '), 409);
+}
+const publicOrder = row => {
+  const attempt = latest(row.id);
+  return {
+    id: row.id, customer: row.customer, dining: row.dining, items: JSON.parse(row.items), cents: row.cents,
+    createdAt: row.created_at,
+    paidAt: row.paid_at ?? (attempt.status === 'paid' ? Math.max(row.created_at, attempt.next_at - 3000) : null),
+    deliveredAt: row.delivered_at,
+    preparation: row.preparation, payment: { requestId: attempt.request_id, method: attempt.method, status: attempt.status,
+      terminalStatus: attempt.provider_status, canSimulate: !!attempt.provider_id && attempt.status === 'pending' }
+  };
+};
+
+class HttpError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+function requireInput(condition, message, status = 400) {
+  if (!condition) throw new HttpError(status, message);
+}
+const uuid = x => typeof x === 'string' && /^[0-9a-f-]{36}$/i.test(x);
+const isMethod = value => Object.hasOwn(methods, value);
+function addAttempt(orderId, requestId, method) {
+  const timestamp = Date.now();
+  db.prepare(`INSERT INTO attempts (id, order_id, request_id, method, status, next_at, created_at)
+    VALUES (?, ?, ?, ?, 'queued', ?, ?)`).run(randomUUID(), orderId, requestId, method, timestamp, timestamp);
+}
+
+function checkout({ requestId, customer, items, method, dining = null }, manual = false) {
+  const cash = manual && method === 'cash';
+  requireInput(uuid(requestId) && (isMethod(method) || cash), 'Confira a forma de pagamento.');
+  const previous = db.prepare('SELECT order_id FROM attempts WHERE request_id=?').get(requestId);
+  if (previous) return publicOrder(findOrder(previous.order_id));
+  requireInput(dining === null || dining === 'here' || dining === 'takeaway', 'Confira onde vai consumir.');
+  const name = typeof customer === 'string' ? customer.trim().replace(/\s+/g, ' ') : '';
+  requireInput(name.length > 0 && name.length <= 60, 'Informe um nome de até 60 caracteres.');
+  requireInput(Array.isArray(items) && items.length > 0 && items.length <= 60, 'Confira o carrinho.');
+  const used = new Set();
+  const lines = items.map(line => {
+    const product = products.find(product => product.id === line?.id);
+    requireInput(product && Number.isInteger(line.quantity) &&
+      line.quantity >= 1 && line.quantity <= 20, 'Produto ou quantidade inválida.');
+    const { nutella = false, drink = null, without = [] } = line;
+    const options = ingredients(product);
+    requireInput(typeof nutella === 'boolean' && (!nutella || isDonut(product)) &&
+      (isSoftDrink(product) ? Object.hasOwn(softDrinks, drink) : drink === null) &&
+      Array.isArray(without) && without.every(value => options.includes(value)),
+      'Confira as opções dos produtos.');
+    const removed = options.filter(value => without.includes(value));
+    const key = JSON.stringify([product.id, nutella, drink, removed]);
+    requireInput(!used.has(key), 'Produto repetido no carrinho.');
+    used.add(key);
+    return { ...product, quantity: line.quantity, nutella, drink, without: removed };
+  });
+  const { total, issue } = priceCart(lines);
+  requireInput(!issue, issue);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    checkAvailability(lines);
+    db.prepare('INSERT INTO orders (id, customer, items, cents, created_at, dining) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(requestId, name, JSON.stringify(lines), total, Date.now(), dining);
+    if (cash) {
+      const now = Date.now();
+      db.prepare("INSERT INTO attempts (id, order_id, request_id, method, status, next_at, created_at) VALUES (?, ?, ?, 'cash', 'paid', ?, ?)")
+        .run(randomUUID(), requestId, requestId, now, now);
+      db.prepare("UPDATE orders SET preparation='preparing', paid_at=? WHERE id=?").run(now, requestId);
+    } else addAttempt(requestId, requestId, method);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+  logPayment(cash ? 'cash_received' : 'attempt_queued', latest(requestId));
+  schedule();
+  return publicOrder(findOrder(requestId));
+}
+
+// Both polling and a future webhook can reconcile the same authoritative order response.
+function applyProviderOrder(attempt, order) {
+  if (order?.id !== attempt.provider_id ||
+      (order.external_reference !== undefined && order.external_reference !== attempt.id)) {
+    throw new ProviderError(502);
+  }
+  const payment = order.transactions?.payments?.[0];
+  let status = attempt.status;
+  if (order.status === 'processed') {
+    const expected = (findOrder(attempt.order_id).cents / 100).toFixed(2);
+    const received = String(payment?.paid_amount ?? order.total_paid_amount ?? '');
+    const exact = /^\d+(\.\d{1,2})?$/.test(received) && Number(received).toFixed(2) === expected;
+    status = order.external_reference === attempt.id && payment?.status === 'processed' &&
+      payment.status_detail === 'accredited' && exact ? 'paid' : 'review';
+  } else if (['failed', 'expired', 'canceled'].includes(order.status)) {
+    status = order.status === 'failed' ? 'declined' : order.status;
+  } else if (order.status === 'action_required' || order.status === 'refunded') {
+    status = 'review';
+  } else if (payment?.status_detail === 'cancellation_requested') {
+    status = 'canceling';
+  }
+  let changed;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    changed = db.prepare(`UPDATE attempts
+      SET status=CASE WHEN ?='pending' AND cancel_requested>0 THEN 'canceling' ELSE ? END,
+          provider_status=?, next_at=?, failures=0
+      WHERE id=? AND status IN ('pending','canceling','review')`)
+      .run(status, status, order.status, Date.now() + 3000, attempt.id);
+    if (status === 'paid' && changed.changes) {
+      db.prepare("UPDATE orders SET preparation='preparing', paid_at=? WHERE id=? AND preparation IS NULL")
+        .run(Date.now(), attempt.order_id);
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+  if (changed.changes && (status !== attempt.status || order.status !== attempt.provider_status)) {
+    logPayment('status_observed', attempt, {
+      status, providerStatus: order.status, providerUpdatedAt: order.last_updated_date,
+      elapsedMs: Date.now() - attempt.created_at
+    });
+  }
+}
+
+function mockOrder(attempt) {
+  const status = attempt.cancel_requested ? 'canceled' : attempt.simulation
+    || (Date.now() - attempt.created_at >= 300_000 ? 'expired' : 'at_terminal');
+  return {
+    id: attempt.provider_id, external_reference: attempt.id, status,
+    transactions: { payments: [{ status, status_detail: 'accredited',
+      paid_amount: (findOrder(attempt.order_id).cents / 100).toFixed(2) }] }
+  };
+}
+
+async function reconcile(attempt) {
+  if (!attempt.provider_id) {
+    const order = provider ? await provider.create(attempt, findOrder(attempt.order_id).cents, terminal)
+      : { id: 'mock-' + attempt.id, status: 'created' };
+    if (typeof order?.id !== 'string') throw new ProviderError(502);
+    db.prepare('UPDATE attempts SET provider_id=?, provider_status=?, next_at=?, failures=0 WHERE id=?')
+      .run(order.id, order.status ?? 'created', Date.now() + 3000, attempt.id);
+    return;
+  }
+  if (!provider) return applyProviderOrder(attempt, mockOrder(attempt));
+  if (attempt.cancel_requested === 1) {
+    try {
+      const order = await provider.cancel(attempt);
+      db.prepare('UPDATE attempts SET cancel_requested=2 WHERE id=?').run(attempt.id);
+      if (order?.id) return applyProviderOrder(attempt, order);
+    } catch (error) {
+      if (!(error instanceof ProviderError) || error.status !== 409) throw error;
+      const order = await provider.get(attempt);
+      if (['created', 'at_terminal'].includes(order.status) &&
+          order.transactions?.payments?.[0]?.status_detail !== 'cancellation_requested') {
+        db.prepare("UPDATE attempts SET cancel_requested=0, status='pending' WHERE id=?").run(attempt.id);
+        attempt.status = 'pending';
+      } else {
+        db.prepare('UPDATE attempts SET cancel_requested=2 WHERE id=?').run(attempt.id);
+      }
+      return applyProviderOrder(attempt, order);
+    }
+  }
+  applyProviderOrder(attempt, await provider.get(attempt));
+}
+
+let timer;
+let running = false;
+let providerReadyAt = 0;
+function schedule() {
+  clearTimeout(timer);
+  if (running) return;
+  db.prepare(`
+    UPDATE attempts SET status='pending', next_at=?
+    WHERE id=(SELECT id FROM attempts WHERE status='queued' ORDER BY rowid LIMIT 1)
+      AND NOT EXISTS (SELECT 1 FROM attempts WHERE status IN ('pending','canceling','review'))
+  `).run(Date.now());
+  const attempt = pending();
+  if (!attempt) return;
+  timer = setTimeout(async () => {
+    running = true;
+    try {
+      await reconcile(attempt);
+    } catch (error) {
+      const code = error instanceof ProviderError ? error.status : 500;
+      const delay = Math.max(error.retryAfter || 0, Math.min(60_000, 3000 * 2 ** Math.min(5, attempt.failures + 1)));
+      if (code === 429) providerReadyAt = Date.now() + delay;
+      if (!attempt.provider_id && [400, 401, 403, 404, 422].includes(code) && !attempt.failures) {
+        db.prepare("UPDATE attempts SET status='error', provider_status='setup_error' WHERE id=?").run(attempt.id);
+      } else if (!attempt.provider_id && Date.now() - attempt.created_at >= 3_600_000) {
+        db.prepare("UPDATE attempts SET status='review' WHERE id=?").run(attempt.id);
+      } else {
+        db.prepare('UPDATE attempts SET next_at=?, failures=failures+1 WHERE id=?')
+          .run(Date.now() + delay, attempt.id);
+      }
+      const current = latest(attempt.order_id);
+      logPayment('reconciliation_error', attempt, {
+        code, status: current.status, retryAt: ['pending', 'canceling'].includes(current.status)
+          ? new Date(Math.max(current.next_at, providerReadyAt)).toISOString() : undefined
+      });
+    } finally {
+      running = false;
+      schedule();
+    }
+  }, Math.max(0, attempt.next_at - Date.now(), providerReadyAt - Date.now()));
+}
+
+async function jsonBody(req) {
+  requireInput(req.headers['content-type']?.startsWith('application/json'), 'Envie JSON.', 415);
+  let input = '';
+  for await (const chunk of req) {
+    input += chunk;
+    requireInput(input.length <= 8192, 'Requisição grande demais.', 413);
+  }
+  try { return JSON.parse(input) ?? {}; } catch { throw new HttpError(400, 'JSON inválido.'); }
+}
+
+const files = {
+  '/': ['index.html', 'text/html'],
+  '/admin': ['index.html', 'text/html'],
+  '/app.js': ['app.js', 'text/javascript'],
+  '/catalog.mjs': ['catalog.mjs', 'text/javascript'],
+  '/fof-logo.png': ['fof-logo.png', 'image/png'],
+  '/donut-menu.jpg': ['donut-menu.jpg', 'image/jpeg'],
+  '/sandwiches.jpg': ['sandwiches.jpg', 'image/jpeg'],
+  '/sides.jpg': ['sides.jpg', 'image/jpeg'],
+  '/welcome.png': ['welcome.png', 'image/png'],
+  '/styles.css': ['styles.css', 'text/css']
+};
+const send = (res, status, body) => res.writeHead(status, {
+  'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store',
+  'X-Content-Type-Options': 'nosniff'
+}).end(JSON.stringify(body));
+const retryable = ['declined', 'expired', 'canceled', 'error'];
+
+createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url, 'http://localhost');
+    const path = url.pathname;
+    if (req.method === 'GET' && Object.hasOwn(files, path)) {
+      const [name, type] = files[path];
+      return res.writeHead(200, {
+        'Content-Type': type.startsWith('text/') ? type + '; charset=utf-8' : type,
+        'Cache-Control': 'no-store',
+        'Content-Security-Policy': "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors " +
+          (path === '/admin' && url.searchParams.has('novo') ? "'self'" : "'none'"),
+        'X-Content-Type-Options': 'nosniff'
+      }).end(readFileSync(new URL('./public/' + name, import.meta.url)));
+    }
+    if (req.method === 'GET' && path === '/api/catalog') {
+      const excluded = new Set(db.prepare('SELECT id FROM unavailable_products').all().map(row => row.id));
+      const popular = db.prepare(`
+        SELECT json_extract(item.value, '$.id') AS product_id,
+          SUM(json_extract(item.value, '$.quantity')) AS quantity
+        FROM orders, json_each(orders.items) AS item
+        WHERE preparation IS NOT NULL
+        GROUP BY product_id ORDER BY quantity DESC, product_id
+      `).all().map(row => row.product_id);
+      const catalog = products.map(product => ({ ...product, available: !excluded.has(product.id) }));
+      const eligible = new Set(catalog.filter(product => product.available && product.category !== 'test').map(product => product.id));
+      const bestSellers = popular.filter(id => eligible.has(id)).slice(0, 6);
+      return send(res, 200, { products: catalog, bestSellers, mode });
+    }
+    const stock = path.match(/^\/api\/admin\/products\/([a-z0-9-]+)$/);
+    if (req.method === 'POST' && stock) {
+      const id = stock[1];
+      requireInput(products.some(product => product.id === id), 'Produto não encontrado.', 404);
+      const { available } = await jsonBody(req);
+      requireInput(typeof available === 'boolean', 'Informe a disponibilidade.');
+      if (available) db.prepare('DELETE FROM unavailable_products WHERE id=?').run(id);
+      else db.prepare('INSERT OR IGNORE INTO unavailable_products (id) VALUES (?)').run(id);
+      return send(res, 200, { id, available });
+    }
+    if (req.method === 'GET' && path === '/api/admin/orders') {
+      const list = db.prepare('SELECT * FROM orders WHERE preparation IS NOT NULL ORDER BY created_at').all();
+      const paymentQueue = db.prepare(`
+        SELECT orders.* FROM attempts JOIN orders ON orders.id=attempts.order_id
+        WHERE attempts.status IN ('queued','pending','canceling','review')
+        ORDER BY attempts.status='queued', attempts.rowid
+      `).all();
+      return send(res, 200, { orders: list.map(publicOrder), paymentQueue: paymentQueue.map(publicOrder), mode });
+    }
+    if (req.method === 'GET' && path === '/api/admin/history') {
+      const start = Number(url.searchParams.get('from') ?? 0);
+      const end = Number(url.searchParams.get('to') ?? Date.now() + 1);
+      requireInput(Number.isSafeInteger(start) && Number.isSafeInteger(end) && start < end, 'Período inválido.');
+      const orders = db.prepare('SELECT * FROM orders WHERE created_at>=? AND created_at<? ORDER BY created_at DESC')
+        .all(start, end).map(publicOrder);
+      return send(res, 200, { orders });
+    }
+    if (req.method === 'POST' && ['/api/orders', '/api/admin/orders'].includes(path)) {
+      return send(res, 200, checkout(await jsonBody(req), path === '/api/admin/orders'));
+    }
+    const match = path.match(/^\/api\/orders\/([0-9a-f-]{36})(?:\/(retry|cancel|simulate|prepare))?$/i);
+    requireInput(match, 'Página não encontrada.', 404);
+    const [, id, action] = match;
+    if (req.method === 'GET' && !action) {
+      const order = findOrder(id);
+      requireInput(order, 'Pedido não encontrado.', 404);
+      return send(res, 200, publicOrder(order));
+    }
+    requireInput(req.method === 'POST' && action, 'Operação inválida.', 405);
+    const body = await jsonBody(req);
+    const order = findOrder(id);
+    requireInput(order, 'Pedido não encontrado.', 404);
+    const attempt = latest(id);
+    if (action === 'retry') {
+      requireInput(uuid(body.requestId) && isMethod(body.method), 'Confira a forma de pagamento.');
+      const previous = db.prepare('SELECT order_id FROM attempts WHERE request_id=?').get(body.requestId);
+      requireInput(!previous || previous.order_id === id, 'Tentativa inválida.', 409);
+      if (!previous) {
+        requireInput(retryable.includes(attempt.status), 'A cobrança anterior ainda está em aberto.', 409);
+        checkAvailability(JSON.parse(order.items));
+        addAttempt(id, body.requestId, body.method);
+        logPayment('attempt_queued', latest(id));
+      }
+    }
+    if (action === 'cancel' && attempt.status === 'queued') {
+      db.prepare("UPDATE attempts SET status='canceled' WHERE id=? AND status='queued'").run(attempt.id);
+    } else if (action === 'cancel' && attempt.status === 'pending') {
+      db.prepare(`UPDATE attempts SET status='canceling', cancel_key=?, cancel_requested=1,
+        next_at=CASE WHEN failures=0 THEN ? ELSE next_at END WHERE id=?`)
+        .run(randomUUID(), Date.now(), attempt.id);
+    }
+    if (action === 'simulate') {
+      requireInput(attempt.status === 'pending' && attempt.provider_id, 'Aguarde a criação da cobrança.', 409);
+      requireInput(['processed', 'failed', 'expired'].includes(body.status), 'Resultado inválido.');
+      logPayment('simulation_requested', attempt, { requestedStatus: body.status });
+      if (provider) {
+        if (providerReadyAt > Date.now()) {
+          logPayment('simulation_delayed', attempt, { retryAt: new Date(providerReadyAt).toISOString() });
+          throw new HttpError(429, 'Aguarde antes de simular novamente.');
+        }
+        try { await provider.simulate(attempt, body.status); } catch (error) {
+          if (error.status === 429) providerReadyAt = Date.now() + Math.max(error.retryAfter, 6000);
+          throw error;
+        }
+      } else {
+        db.prepare('UPDATE attempts SET simulation=? WHERE id=? AND simulation IS NULL').run(body.status, attempt.id);
+      }
+    }
+    if (action === 'prepare') {
+      requireInput(attempt.status === 'paid' && body.status === 'delivered',
+        'Somente pedidos pagos podem mudar de etapa.', 409);
+      db.prepare("UPDATE orders SET preparation=?, delivered_at=COALESCE(delivered_at, ?) WHERE id=?")
+        .run(body.status, Date.now(), id);
+    }
+    schedule();
+    return send(res, 200, publicOrder(findOrder(id)));
+  } catch (error) {
+    if (error instanceof HttpError) return send(res, error.status, { error: error.message });
+    if (error instanceof ProviderError) return send(res, error.status === 429 ? 429 : 502, {
+      error: error.status === 429 ? 'Limite temporário do Mercado Pago. Aguarde e tente novamente.'
+        : 'O Mercado Pago não confirmou a operação. Confira o status antes de repetir.'
+    });
+    console.error('Falha interna:', error.code ?? error.name);
+    return send(res, 500, { error: 'Falha interna. O pedido pode ser retomado nesta tela.' });
+  }
+}).listen(Number(process.env.PORT || 3000), '127.0.0.1', () => {
+  console.log('Totem Fof Donuts disponível em http://localhost:' + (process.env.PORT || 3000) + ' (' + mode + ')');
+  schedule();
+});

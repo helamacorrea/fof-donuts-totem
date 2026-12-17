@@ -1,0 +1,823 @@
+import { categories, donutPrices, priceCart, isDonut, isSoftDrink, softDrinks,
+  ingredients, abbreviations, customizationLabel } from './catalog.mjs';
+
+const app = document.querySelector('#app');
+const modeLabel = document.querySelector('#mode');
+const notice = document.querySelector('#notice');
+const manual = location.pathname === '/admin' && new URLSearchParams(location.search).has('novo');
+const admin = location.pathname === '/admin' && !manual;
+const currency = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' });
+const money = cents => currency.format(cents / 100);
+const methods = { pix: 'Pix', credit: 'Crédito', debit: 'Débito', cash: 'Dinheiro' };
+const diningLabels = { here: 'Comer aqui', takeaway: 'Para levar' };
+const labels = {
+  queued: 'Na fila da maquininha',
+  pending: 'Aguardando pagamento', canceling: 'Aguardando cancelamento',
+  paid: 'Pagamento confirmado', declined: 'Pagamento recusado', canceled: 'Pagamento cancelado',
+  expired: 'Cobrança expirada', review: 'Pagamento em conferência', error: 'Falha ao enviar cobrança'
+};
+const descriptions = {
+  queued: 'A maquininha está ocupada. Seu pagamento será enviado automaticamente quando chegar a vez.',
+  canceling: 'Aguarde a confirmação do cancelamento antes de tentar de novo.',
+  paid: 'Seu pedido já está na fila. Vamos chamar você pelo nome.',
+  declined: 'Escolha uma forma de pagamento e tente novamente.',
+  canceled: 'Você pode tentar novamente com este mesmo pedido.',
+  expired: 'Escolha uma forma de pagamento para gerar outra cobrança.',
+  review: 'Chame a equipe para conferir o pagamento na maquininha.',
+  error: 'Confira as credenciais de teste do Mercado Pago antes de tentar novamente.'
+};
+const active = status => ['queued', 'pending', 'canceling'].includes(status);
+const escapeHtml = value => String(value).replace(/[&<>"']/g, char => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+})[char]);
+const manualSession = new URLSearchParams(location.search).get('sessao') ?? '';
+const draftKey = manual ? 'fof-manual-order' + manualSession : 'fof-order-draft';
+const checkoutKey = manual ? 'fof-manual-checkout' + manualSession : 'fof-checkout-request';
+const retryKey = manual ? 'fof-manual-retry' + manualSession : 'fof-retry-request';
+let products = [];
+let bestSellers = [];
+let category = 'recommended';
+const categoryPhotos = {
+  recommended: 'fof-burger', xis: 'x-salada', burgers: 'bacon-burger',
+  donuts: 'rosa', fries: 'fries', drinks: 'cola-can', test: 'rosa'
+};
+const suggestedProducts = ['x-bacon', 'x-salada', 'rosa', 'oreo', 'ouro-branco', 'refri-lata'];
+let adminTab = 'preparing';
+let adminPage = 0;
+let adminOrders = [];
+let paymentQueue = [];
+let stockFilter = 'today';
+let customer = '';
+let dining;
+let step = 'welcome';
+let cart = new Map();
+let order;
+let timer;
+let paymentResetTimer;
+let inFlight = false;
+
+async function api(path, body) {
+  const response = await fetch(path, body === undefined ? {} : {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+  });
+  const data = await response.json();
+  if (!response.ok) {
+    const error = new Error(data.error);
+    error.status = response.status;
+    throw error;
+  }
+  return data;
+}
+function message(text = '') {
+  notice.textContent = text;
+  notice.hidden = !text;
+}
+function setMode(mode) {
+  modeLabel.textContent = mode === 'sandbox' ? 'Sandbox Mercado Pago' : 'Simulação local';
+}
+function choices(disabled = false, cash = false) {
+  return '<div class="payment-options">' +
+    Object.entries(methods).filter(([id]) => cash || id !== 'cash').map(([id, label]) =>
+      `<button class="payment-option" type="submit" name="method" value="${id}" ${disabled ? 'disabled' : ''}>
+        <span class="payment-art payment-art--${id}" aria-hidden="true"><span></span></span>
+        ${id === 'cash' ? 'Dinheiro' : label}</button>`
+    ).join('') + '</div>';
+}
+function showStep(next) {
+  step = next;
+  window.scrollTo(0, 0);
+  if (next === 'welcome') {
+    app.innerHTML = `<section class="welcome">
+      <div class="welcome-copy"><h1>Seu pedido<br> do seu jeito<span>.</span></h1>
+      <button class="primary" data-step="dining">Toque para começar <span aria-hidden="true">→</span></button></div>
+      <div class="welcome-photo" role="img" aria-label="Donuts e hambúrguer Fof">${foodImage('fof-burger')}</div>
+    </section>`;
+  } else if (next === 'dining') {
+    app.innerHTML = `<section class="stage"><h1>Onde você vai comer<span>?</span></h1>
+      <div class="dining-options">
+        <button data-dining="here"><span aria-hidden="true">🍽️</span>Comer aqui</button>
+        <button data-dining="takeaway"><span aria-hidden="true">🛍️</span>Para levar</button>
+      </div><button class="secondary" data-step="welcome">Voltar</button></section>`;
+  } else if (next === 'menu') {
+    menu();
+  } else {
+    showBasket();
+  }
+  app.querySelector('h1')?.setAttribute('tabindex', '-1');
+  app.querySelector('h1')?.focus({ preventScroll: true });
+}
+function menu() {
+  const recommended = category === 'recommended';
+  const navigation = { recommended: 'Recomendados', ...categories };
+  const choices = recommended
+    ? [...new Set([...bestSellers, ...suggestedProducts])].map(id => products.find(p => p.id === id && p.available)).filter(Boolean).slice(0, 6)
+    : products.filter(p => p.category === category && p.id !== 'nutella');
+  const donutInCart = cartLines().some(isDonut);
+  app.innerHTML = `
+    <div class="kiosk">
+      <nav class="kiosk-sidebar" aria-label="Categorias do cardápio">${Object.entries(navigation).map(([id, label]) =>
+        `<button data-category="${id}" aria-pressed="${id === category}">${foodImage(categoryPhotos[id])}
+          <span>${label}</span></button>`).join('')}</nav>
+      <section aria-labelledby="menu-title">
+        <div class="intro"><button class="secondary" data-step="dining">‹ ${diningLabels[dining]}</button>
+          <h1 id="menu-title">${navigation[category]}<span>.</span></h1></div>
+        ${recommended && bestSellers.length ? '<p class="recommendation-note">Mais pedidos e sugestões da casa</p>' : ''}
+        ${category === 'donuts' ? `<p class="packs">${donutPrices.slice(1).map((price, i) =>
+          `<span>${i + 1} ${i === 0 ? 'donut' : 'donuts'} <strong>${money(price)}</strong></span>`).join('')}</p>` : ''}
+        <div class="products">${choices.map(p => `
+          <article class="product ${p.available ? '' : 'unavailable'}" ${p.available ? `data-product="${p.id}"` : ''}>
+            ${foodImage(p.image)}
+            <div class="product-detail"><h2>${escapeHtml(p.name)}</h2>
+              ${recommended && bestSellers.includes(p.id) ? '<span class="popular-label">Mais pedido</span>' : ''}
+              ${p.description ? `<p>${escapeHtml(p.description)}</p>` : ''}
+              <div class="product-bottom"><strong>${donutInCart && isDonut(p)
+                ? `<del>${money(p.cents)}</del> <span>${money(1499)}</span><small> por donut no combo</small>`
+                : money(p.cents)}</strong>
+              ${p.available ? `<button type="button" class="add" data-add="${p.id}" aria-label="Adicionar ${escapeHtml(p.name)}">+</button>`
+                : '<span class="stock-label">Indisponível</span>'}</div>
+            </div>
+          </article>`).join('')}</div>
+        ${choices.length ? '' : '<p>Escolha uma categoria para ver os produtos.</p>'}
+      </section>
+      <footer class="checkout-bar" id="basket"></footer>
+    </div><dialog id="product-options" class="product-sheet" aria-labelledby="product-title"></dialog>`;
+  showBasket();
+}
+function foodImage(image = 'rosa') {
+  return `<span class="food-image food-${escapeHtml(image)}" aria-hidden="true"></span>`;
+}
+function cartLines() {
+  return [...cart].map(([key, quantity]) => {
+    const options = JSON.parse(key);
+    return { ...products.find(product => product.id === options.id), ...options, quantity, key };
+  });
+}
+function changeCart(key, delta) {
+  const quantity = Math.min(20, (cart.get(key) ?? 0) + delta);
+  if (quantity > 0) cart.set(key, quantity);
+  else cart.delete(key);
+}
+function addProduct(id, options = {}) {
+  const { nutella = false, drink = null, without = [] } = options;
+  changeCart(JSON.stringify({ id, nutella, drink, without }), 1);
+  if (step === 'menu') {
+    menu();
+    app.querySelector(`[data-add="${id}"]`)?.focus({ preventScroll: true });
+  }
+}
+function chooseProduct(id) {
+  const product = products.find(p => p.id === id && p.available);
+  if (!product) return;
+  const removable = ingredients(product);
+  const drinks = isSoftDrink(product);
+  const nutella = isDonut(product) && products.some(p => p.id === 'nutella' && p.available);
+  if (!removable.length && !drinks && !nutella) return addProduct(id);
+  const sheet = document.querySelector('#product-options');
+  sheet.innerHTML = `<form id="customize" data-product-id="${id}">
+    <div class="sheet-heading"><h2 id="product-title">${escapeHtml(product.name)}</h2>
+      <button type="button" class="secondary" data-close-sheet aria-label="Fechar">×</button></div>
+    ${removable.length ? `<div data-complete-question><p>Gostaria do seu ${escapeHtml(product.name)} completo?</p>
+      <div class="sheet-actions"><button type="button" class="secondary" data-customize-ingredients>Não</button>
+        <button class="primary" value="complete">Sim</button></div></div>
+      <div data-ingredient-options hidden><fieldset><legend tabindex="-1">Quais ingredientes você quer retirar?</legend>
+      ${removable.map(name => `<label><input type="checkbox" name="without" value="${escapeHtml(name)}"> Sem ${escapeHtml(name)}</label>`).join('')}</fieldset>
+      <button class="primary">Adicionar ao pedido</button></div>` : ''}
+    ${nutella ? `<div class="nutella-question">${foodImage(product.image)}
+      <p>Gostaria de adicionar recheio de Nutella <strong>(+ R$ 4,00)</strong>? <span class="nutella-jar" aria-hidden="true"></span></p></div>
+      <div class="sheet-actions"><button class="secondary" value="plain">Não</button>
+        <button class="primary" value="nutella">Sim</button></div>` : ''}
+    ${drinks ? `<fieldset><legend>Escolha o refrigerante</legend>${Object.entries(softDrinks).map(([key, name]) =>
+      `<label><input type="radio" name="drink" value="${key}" required> ${name}</label>`).join('')}</fieldset>` : ''}
+    ${drinks ? '<button class="primary">Adicionar ao pedido</button>' : ''}</form>`;
+  sheet.showModal();
+}
+function showBasket() {
+  const chosen = cartLines();
+  const { total, discount, issue } = priceCart(chosen);
+  const blocked = chosen.some(p => !p.available || (p.nutella && !products.find(item => item.id === 'nutella')?.available))
+    ? 'Remova os itens indisponíveis para continuar.' : issue;
+  if (step === 'menu') {
+    const count = [...cart.values()].reduce((sum, quantity) => sum + quantity, 0);
+    document.querySelector('#basket').innerHTML = `
+      <button class="basket-review" data-step="review" ${count ? '' : 'disabled'}>
+        <span><small>${count} ${count === 1 ? 'item' : 'itens'}</small><strong>${money(total)}</strong></span>
+        <span class="primary">Revisar pedido →</span></button>`;
+    return;
+  }
+  if (step === 'pay') {
+    app.innerHTML = `<section class="stage payment-stage"><h1>Como você quer pagar<span>?</span></h1>
+      <p>${escapeHtml(customer)} · ${diningLabels[dining]} · <strong>${money(total)}</strong></p>
+      ${blocked ? `<p role="status">${blocked}</p>` : ''}
+      <form id="checkout">${choices(!!blocked, manual)}</form>
+      <button class="secondary" data-step="review">Voltar</button></section>`;
+    return;
+  }
+  app.innerHTML = `<section class="stage"><h1>Revise seu pedido<span>.</span></h1>
+    <p>${diningLabels[dining]}</p>
+    <div class="cart-lines">${chosen.length ? chosen.map(p => `
+      <div class="cart-row"><div><strong>${escapeHtml(p.name)}</strong><small>${escapeHtml(customizationLabel(p))}</small>
+        <small>${p.available ? money((p.cents + (p.nutella ? 400 : 0)) * p.quantity) : 'Indisponível'}</small></div>
+      <div class="stepper"><button type="button" data-line-minus="${escapeHtml(p.key)}" aria-label="Remover ${escapeHtml(p.name)}">−</button>
+      <span>${p.quantity}</span><button type="button" data-line-plus="${escapeHtml(p.key)}" aria-label="Adicionar ${escapeHtml(p.name)}" ${p.available ? '' : 'disabled'}>+</button></div></div>
+    `).join('') : '<p class="muted">Seu carrinho está vazio.</p>'}</div>
+    ${discount ? `<div class="total"><span>Desconto dos donuts</span><strong>−${money(discount)}</strong></div>` : ''}
+    <div class="total"><span>Total</span><strong>${money(total)}</strong></div>
+    ${blocked ? `<p role="status">${blocked}</p>` : ''}
+    <form id="review" autocomplete="off">
+      <label for="customer">Seu nome</label>
+      <input id="customer" name="customer" maxlength="60" autocomplete="off" spellcheck="false" ${manual ? 'required' : 'inputmode="none" readonly'} placeholder="Como podemos chamar você?" value="${escapeHtml(customer)}">
+      ${manual ? '' : '<div class="name-keyboard" aria-label="Teclado virtual" hidden></div>'}
+      <button class="primary" ${chosen.length && !blocked ? '' : 'disabled'}>Continuar para pagamento →</button>
+    </form>
+    <button class="secondary" data-step="menu">Voltar ao cardápio</button></section>`;
+}
+function showOrder() {
+  const { payment } = order;
+  const status = payment.status;
+  const atTerminal = status === 'pending' && payment.terminalStatus === 'at_terminal';
+  const instruction = status === 'pending'
+    ? (atTerminal ? 'Se ainda não pagou, conclua na maquininha. A confirmação aparece aqui automaticamente.' : 'Estamos preparando o pagamento na maquininha. Pode aguardar nesta tela.')
+    : descriptions[status];
+  app.innerHTML = `<section class="payment panel">
+    <div class="payment-icon ${status === 'paid' ? 'success' : ''}" aria-hidden="true">${atTerminal ? '<span class="payment-spinner"></span>' : status === 'paid' ? '✓' : '✿'}</div>
+    <p class="payment-context">${escapeHtml(order.customer)} · ${methods[payment.method]}</p>
+    <div role="status"><h1>${labels[status]}</h1><p>${instruction}</p></div><strong class="amount">${money(order.cents)}</strong>
+    ${payment.canSimulate ? `<div class="simulation"><p>Simular resultado de teste</p><div class="actions">
+      <button data-action="simulate" data-status="processed">Aprovar</button>
+      <button data-action="simulate" data-status="failed">Recusar</button>
+      <button data-action="simulate" data-status="expired">Expirar</button></div></div>` : ''}
+    ${['queued', 'pending'].includes(status) ? '<button data-action="cancel" class="secondary">Cancelar cobrança</button>' : ''}
+    ${['declined', 'canceled', 'expired', 'error'].includes(status) ? `
+      <form id="retry" aria-label="Tentar novamente">${choices()}</form>` : ''}
+    ${!active(status) && status !== 'review' ? `<button class="secondary" data-action="new">${manual && window.parent !== window ? 'Fechar pedido' : 'Novo pedido'}</button>` : ''}
+    ${['paid', 'declined', 'canceled', 'expired'].includes(status) ? `<p class="payment-countdown">
+      ${manual && window.parent !== window ? 'O modal fecha em' : 'Voltando ao início em'} <strong data-countdown>20</strong> s</p>` : ''}
+  </section>`;
+}
+function updateOrder(next) {
+  if (saved(retryKey)?.requestId === next.payment.requestId) sessionStorage.removeItem(retryKey);
+  if (next.payment.status === 'paid' && order?.payment.status !== 'paid') message();
+  if (JSON.stringify(next) !== JSON.stringify(order)) {
+    order = next;
+    showOrder();
+    schedulePaymentReset();
+  }
+  watchOrder();
+}
+function schedulePaymentReset() {
+  clearTimeout(paymentResetTimer);
+  if (inFlight || !['paid', 'declined', 'canceled', 'expired'].includes(order?.payment.status)) return;
+  const deadline = Date.now() + 20_000;
+  const counter = app.querySelector('[data-countdown]');
+  function tick() {
+    if (inFlight) return;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return resetOrder();
+    if (counter) counter.textContent = Math.ceil(remaining / 1000);
+    paymentResetTimer = setTimeout(tick, remaining % 1000 || 1000);
+  }
+  tick();
+}
+
+function resetOrder() {
+  clearTimeout(paymentResetTimer);
+  clearTimeout(timer);
+  sessionStorage.removeItem(draftKey);
+  sessionStorage.removeItem(retryKey);
+  order = undefined;
+  cart = new Map();
+  customer = '';
+  dining = undefined;
+  category = 'recommended';
+  message();
+  const modal = manual && window.frameElement?.closest('dialog#manual-order');
+  if (modal?.open) {
+    modal.close();
+    return;
+  }
+  if (manual) history.replaceState(null, '', '/admin?novo&sessao=' + encodeURIComponent(manualSession));
+  showStep(manual ? 'dining' : 'welcome');
+}
+function watchOrder() {
+  clearTimeout(timer);
+  if (!order || !active(order.payment.status)) return;
+  timer = setTimeout(async () => {
+    if (inFlight) return watchOrder();
+    const current = order;
+    try {
+      const next = await api('/api/orders/' + current.id);
+      if (order === current && !inFlight) updateOrder(next);
+    } catch {
+      message('A conexão caiu. Vamos continuar consultando o pedido.');
+    } finally {
+      watchOrder();
+    }
+  }, 1500);
+}
+async function runAction(button, work) {
+  if (inFlight) return;
+  inFlight = true;
+  if (button) button.disabled = true;
+  message();
+  try { await work(); } catch (error) {
+    message(error.message || 'Não foi possível conectar ao servidor.');
+  } finally {
+    inFlight = false;
+    schedulePaymentReset();
+    if (button?.isConnected) button.disabled = false;
+  }
+}
+function saved(key) {
+  return JSON.parse(sessionStorage.getItem(key) || 'null');
+}
+async function submitCheckout(payload) {
+  sessionStorage.setItem(checkoutKey, JSON.stringify(payload));
+  let next;
+  try { next = await api(manual ? '/api/admin/orders' : '/api/orders', payload); } catch (error) {
+    if ([400, 409, 415].includes(error.status)) sessionStorage.removeItem(checkoutKey);
+    throw error;
+  }
+  sessionStorage.setItem(draftKey, next.id);
+  sessionStorage.removeItem(checkoutKey);
+  updateOrder(next);
+}
+
+function queueSize() {
+  const columns = innerWidth >= 1220 ? 5 : innerWidth >= 970 ? 4 : innerWidth >= 740 ? 3 : innerWidth >= 490 ? 2 : 1;
+  const rows = Math.min(6, Math.max(1, Math.floor((innerHeight - (innerWidth >= 740 ? 132 : 228)) / 150)));
+  return columns * rows;
+}
+function itemContent(item) {
+  const details = customizationLabel(item);
+  const markers = [item.nutella && 'nut', ...(item.without ?? []).map(name => 's/' + (abbreviations[name] ?? name))]
+    .filter(Boolean).map(label => `(${escapeHtml(label)})`).join(' ');
+  return `${item.quantity}× ${escapeHtml(item.name)}${item.drink ? ' · ' + escapeHtml(softDrinks[item.drink]) : ''}
+    ${markers ? `<span class="item-modification" title="${escapeHtml(details)}">${markers}</span>` : ''}`;
+}
+const itemText = item => `<li>${itemContent(item)}</li>`;
+const checkedItems = admin ? new Set(JSON.parse(localStorage.getItem('fof-prepared-items') || '[]')) : new Set();
+function queueItem(order, item, index) {
+  if (adminTab !== 'preparing') return itemText(item);
+  const key = `${order.id}:${index}`;
+  return `<li><button type="button" class="queue-item" data-check-item="${key}"
+    aria-pressed="${checkedItems.has(key)}">${itemContent(item)}</button></li>`;
+}
+const itemImage = item => item.image ?? products.find(product => product.id === item.id)?.image ?? 'rosa';
+const diningBadge = dining => diningLabels[dining]
+  ? `<span><span aria-hidden="true">${dining === 'here' ? '🍽️' : '🛍️'}</span> ${diningLabels[dining]}</span>` : '';
+const orderMeta = order => `${methods[order.payment.method]} · ${money(order.cents)}${order.dining ? ' · ' + diningBadge(order.dining) : ''}`;
+
+function formatDuration(milliseconds) {
+  const seconds = Math.max(0, Math.floor(milliseconds / 1000));
+  const hours = Math.floor(seconds / 3600);
+  const minutes = String(Math.floor(seconds / 60) % 60).padStart(2, '0');
+  return (hours ? hours + ':' : '') + minutes + ':' + String(seconds % 60).padStart(2, '0');
+}
+function preparationTime(order) {
+  return order.preparation === 'delivered' && order.paidAt != null && order.deliveredAt >= order.paidAt
+    ? order.deliveredAt - order.paidAt : null;
+}
+function updateClocks() {
+  const now = Date.now();
+  for (const clock of app.querySelectorAll('[data-paid-at]')) {
+    const elapsed = (Number(clock.dataset.deliveredAt) || now) - Number(clock.dataset.paidAt);
+    clock.textContent = formatDuration(elapsed);
+    clock.dataset.color = elapsed > 1_800_000 ? 'red' : elapsed > 900_000 ? 'orange' : 'green';
+  }
+}
+
+const localDate = new Intl.DateTimeFormat('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
+let historyPeriod = { from: '', to: '' };
+let historyPreset = 'today';
+const historyPresets = { today: 'Hoje', week: '7 dias', month: '30 dias', all: 'Todo o período', custom: 'Personalizado' };
+function localDay(date) {
+  return [date.getFullYear(), date.getMonth() + 1, date.getDate()].map(part => String(part).padStart(2, '0')).join('-');
+}
+let historyOrders = null;
+let historyRequest = 0;
+function renderHistory() {
+  const orders = historyOrders ?? [];
+  const paid = orders.filter(order => order.payment.status === 'paid');
+  const total = paid.reduce((sum, order) => sum + order.cents, 0);
+  const durations = orders.map(preparationTime).filter(time => time !== null);
+  const average = durations.length ? formatDuration(durations.reduce((sum, time) => sum + time, 0) / durations.length) : '—';
+  return `<nav class="category-nav history-presets" aria-label="Período do histórico">${Object.entries(historyPresets).map(([id, label]) =>
+    `<button type="button" data-history-preset="${id}" aria-pressed="${historyPreset === id}">${label}</button>`).join('')}</nav>
+    ${historyPreset === 'custom' ? `<form id="history-period" class="history-period">
+    <label>De <input type="date" name="from" value="${escapeHtml(historyPeriod.from)}"></label>
+    <label>Até <input type="date" name="to" value="${escapeHtml(historyPeriod.to)}"></label>
+    <button class="primary">Filtrar</button></form>` : ''}
+    ${historyOrders === null ? '<p role="status">Carregando histórico…</p>' : `
+    <p class="history-summary"><strong>${orders.length}</strong> pedidos · <strong>${paid.length}</strong> pagos ·
+      <strong>${money(total)}</strong> recebido · Tempo médio de preparo <strong>${average}</strong></p>
+    ${orders.length ? `<div class="history-table"><table><thead><tr><th>Data</th><th>Cliente</th><th>Pagamento</th><th>Total</th><th>Tempo de preparo</th><th></th></tr></thead>
+      <tbody>${orders.map(order => {
+        const duration = preparationTime(order);
+        return `<tr><td>${localDate.format(order.createdAt)}</td><td>${escapeHtml(order.customer)}</td>
+          <td>${methods[order.payment.method]} · ${labels[order.payment.status]}</td><td>${money(order.cents)}</td>
+          <td>${duration === null ? '—' : formatDuration(duration)}</td>
+          <td><button class="secondary" data-details="${order.id}" aria-label="Detalhes de ${escapeHtml(order.customer)}">Detalhes</button></td></tr>`;
+      }).join('')}</tbody></table></div>`
+      : '<p>Nenhum pedido no período.</p>'}`}`;
+}
+async function loadHistory() {
+  const request = ++historyRequest;
+  const params = new URLSearchParams();
+  let { from, to } = historyPeriod;
+  if (historyPreset !== 'custom') {
+    const days = { today: 1, week: 7, month: 30 }[historyPreset];
+    const today = new Date();
+    const start = new Date(today);
+    start.setDate(today.getDate() - (days ?? 1) + 1);
+    from = days ? localDay(start) : '';
+    to = days ? localDay(today) : '';
+  }
+  if (from) params.set('from', new Date(from + 'T00:00:00').getTime());
+  if (to) {
+    const end = new Date(to + 'T00:00:00');
+    end.setDate(end.getDate() + 1);
+    params.set('to', end.getTime());
+  }
+  try {
+    const result = await api('/api/admin/history?' + params);
+    if (request !== historyRequest || adminTab !== 'history') return;
+    historyOrders = result.orders;
+    showAdmin();
+  } catch (error) {
+    if (request === historyRequest && adminTab === 'history') message(error.message);
+  }
+}
+
+function showAdmin() {
+  const focused = document.activeElement?.dataset.id;
+  const preparing = adminOrders.filter(order => order.preparation !== 'delivered');
+  const today = localDay(new Date());
+  const delivered = adminOrders.filter(order =>
+    order.preparation === 'delivered' && localDay(new Date(order.deliveredAt ?? order.createdAt)) === today
+  ).reverse();
+  const orders = adminTab === 'preparing' ? preparing : delivered;
+  const size = queueSize();
+  const pages = Math.max(1, Math.ceil(orders.length / size));
+  adminPage = Math.min(adminPage, pages - 1);
+  const tabs = { preparing: `Em preparo (${preparing.length})`, delivered: `Entregues (${delivered.length})`,
+    payments: `Pagamentos (${paymentQueue.length})`, stock: 'Disponibilidade', history: 'Histórico' };
+  app.innerHTML = `<div class="admin-toolbar"><h1>Painel da loja</h1>
+    <button class="new-manual-order" data-manual="new">+ Pedido manual</button>
+    <nav class="category-nav" aria-label="Painel">${Object.entries(tabs).map(([id, label]) =>
+      `<button data-admin-tab="${id}" aria-pressed="${adminTab === id}">${label}</button>`).join('')}</nav>
+    ${['preparing', 'delivered'].includes(adminTab) && pages > 1 ? `<div class="pagination">
+      <button data-page="-1" aria-label="Página anterior" ${adminPage ? '' : 'disabled'}>‹</button>
+      <span>${adminPage + 1} / ${pages}</span>
+      <button data-page="1" aria-label="Próxima página" ${adminPage + 1 < pages ? '' : 'disabled'}>›</button>
+    </div>` : ''}</div>
+    ${adminTab === 'stock' ? `<div class="stock-toolbar"><label for="stock-category">Categoria</label>
+      <select id="stock-category"><option value="today">Todas</option>${Object.entries(categories).map(([id, label]) =>
+        `<option value="${id}" ${stockFilter === id ? 'selected' : ''}>${label}</option>`).join('')}</select></div>
+      <div class="stock-list">${products.filter(p => stockFilter === 'today' || stockFilter === p.category).map(p =>
+        `<label>${foodImage(p.image)} <strong>${escapeHtml(p.name)}</strong>
+          <span><input type="checkbox" data-stock="${p.id}" ${p.available ? 'checked' : ''}> Disponível</span></label>`).join('')}</div>`
+    : adminTab === 'payments' ? (paymentQueue.length ? `<div class="payment-queue">${paymentQueue.map(order =>
+      `<article class="panel"><strong>${escapeHtml(order.customer)}</strong>
+        <p>${labels[order.payment.status]} · ${money(order.cents)}</p>
+        <button class="secondary" data-manual="${order.id}">Acompanhar pagamento</button></article>`).join('')}</div>`
+      : '<p class="muted">Nenhum pagamento na fila.</p>')
+    : adminTab === 'history' ? renderHistory()
+    : orders.length ? `<div class="order-grid">${orders.slice(adminPage * size, (adminPage + 1) * size).map(order =>
+      `<article class="queue-card"><div class="queue-heading"><button class="queue-details" data-details="${order.id}" aria-label="Detalhes de ${escapeHtml(order.customer)}">
+        <span class="thumb-stack">${order.items.slice(0, 3).map(item => foodImage(itemImage(item))).join('')}</span>
+        <strong title="${escapeHtml(order.customer)}">${escapeHtml(order.customer)}</strong></button>
+        ${order.paidAt && (adminTab === 'preparing' || order.deliveredAt) ? `<time class="queue-clock" data-paid-at="${order.paidAt}"
+          data-delivered-at="${order.deliveredAt ?? ''}" aria-label="Tempo de preparo"></time>` : ''}</div>
+        <ul>${order.items.map((item, index) => queueItem(order, item, index)).join('')}</ul>
+        <div class="queue-footer">
+          ${diningBadge(order.dining)}
+          ${adminTab === 'preparing' ? `<button class="deliver" data-id="${order.id}" aria-label="Marcar pedido de ${escapeHtml(order.customer)} como entregue">Entregue</button>` : ''}
+        </div></article>`).join('')}</div>`
+    : '<p class="muted">Nenhum pedido nesta etapa.</p>'}
+    <dialog id="order-details"></dialog>`;
+  const itemLists = [...app.querySelectorAll('.queue-card ul')];
+  // Measure the wrapped text at full width before deciding which lists need two columns.
+  const longLists = itemLists.filter(list => list.getBoundingClientRect().height > 88);
+  longLists.forEach(list => list.classList.add('queue-items-columns'));
+  updateClocks();
+  if (focused) app.querySelector(`[data-id="${focused}"]`)?.focus();
+}
+
+function showOrderDetails(id) {
+  const order = (adminTab === 'history' ? historyOrders ?? [] : adminOrders).find(order => order.id === id);
+  if (!order) return;
+  const dialog = document.querySelector('#order-details');
+  dialog.innerHTML = `<form method="dialog"><button class="secondary" aria-label="Fechar detalhes">Fechar</button></form>
+    <h2>${escapeHtml(order.customer)}</h2><p>${orderMeta(order)}</p>
+    <ul>${order.items.map(itemText).join('')}</ul>`;
+  dialog.showModal();
+}
+
+async function readCatalog() {
+  const data = await api('/api/catalog');
+  const nextBestSellers = data.bestSellers ?? [];
+  const changed = JSON.stringify([products, bestSellers]) !== JSON.stringify([data.products, nextBestSellers]);
+  products = data.products;
+  bestSellers = nextBestSellers;
+  return { changed, mode: data.mode };
+}
+
+let snapshot;
+async function refreshAdmin() {
+  clearTimeout(timer);
+  try {
+    const [data] = await Promise.all([api('/api/admin/orders'), readCatalog()]);
+    setMode(data.mode);
+    const current = JSON.stringify([localDay(new Date()), data.orders, data.paymentQueue, products]);
+    if (snapshot !== current && !inFlight && !document.querySelector('dialog[open]')) {
+      snapshot = current;
+      adminOrders = data.orders;
+      paymentQueue = data.paymentQueue ?? [];
+      if (adminTab !== 'history') showAdmin();
+    }
+  } catch {
+    message('Não foi possível atualizar a fila. Tentaremos novamente.');
+  } finally {
+    timer = setTimeout(refreshAdmin, 2000);
+  }
+}
+
+app.addEventListener('input', event => {
+  if (event.target.name === 'customer') customer = event.target.value;
+});
+app.addEventListener('submit', event => {
+  if (event.target.method === 'dialog') return;
+  event.preventDefault();
+  const form = event.target;
+  if (form.id === 'customize') {
+    const values = new FormData(form);
+    const id = form.dataset.productId;
+    document.querySelector('#product-options').close();
+    addProduct(id, {
+      nutella: event.submitter?.value === 'nutella', drink: values.get('drink'), without: values.getAll('without')
+    });
+    return;
+  }
+  const selected = event.submitter?.value;
+  if (form.id === 'history-period') {
+    const values = new FormData(form);
+    const from = values.get('from');
+    const to = values.get('to');
+    if (from && to && from > to) return message('A data inicial deve ser anterior ou igual à data final.');
+    message();
+    historyPeriod = { from, to };
+    loadHistory();
+  } else if (form.id === 'review') {
+    customer = customer.trim();
+    if (!customer) return message('Informe seu nome para continuar.');
+    message();
+    showStep('pay');
+  } else if (form.id === 'checkout' && selected) {
+    runAction(event.submitter, () => submitCheckout(saved(checkoutKey) || {
+      requestId: crypto.randomUUID(), customer, dining, method: selected,
+      items: [...cart].map(([key, quantity]) => ({ ...JSON.parse(key), quantity }))
+    }));
+  } else if (form.id === 'retry' && selected) {
+    runAction(event.submitter, async () => {
+      const key = saved(retryKey) || { requestId: crypto.randomUUID(), method: selected };
+      sessionStorage.setItem(retryKey, JSON.stringify(key));
+      try {
+        updateOrder(await api('/api/orders/' + order.id + '/retry', key));
+      } catch (error) {
+        if ([400, 409].includes(error.status)) sessionStorage.removeItem(retryKey);
+        throw error;
+      }
+    });
+  }
+});
+app.addEventListener('click', async event => {
+  const button = event.target.closest('button');
+  if (inFlight) return;
+  const productCard = event.target.closest('[data-product]');
+  if (productCard) return chooseProduct(productCard.dataset.product);
+  if (!button) return;
+  if (button.dataset.historyPreset) {
+    historyPreset = button.dataset.historyPreset;
+    message();
+    if (historyPreset === 'custom') {
+      ++historyRequest;
+      showAdmin();
+      app.querySelector('#history-period input').focus();
+      return;
+    }
+    historyOrders = null;
+    showAdmin();
+    loadHistory();
+    return;
+  }
+  const { action, status, id, linePlus, lineMinus } = button.dataset;
+  if (button.hasAttribute('data-close-sheet')) return document.querySelector('#product-options').close();
+  if (button.hasAttribute('data-customize-ingredients')) {
+    const sheet = button.closest('dialog');
+    sheet.querySelector('[data-complete-question]').hidden = true;
+    const options = sheet.querySelector('[data-ingredient-options]');
+    options.hidden = false;
+    options.querySelector('legend').focus();
+    return;
+  }
+  if (button.hasAttribute('data-keyboard-key')) return typeCustomerKey(button.dataset.keyboardKey);
+  if (button.dataset.checkItem) {
+    const key = button.dataset.checkItem;
+    if (!checkedItems.delete(key)) checkedItems.add(key);
+    button.setAttribute('aria-pressed', String(checkedItems.has(key)));
+    localStorage.setItem('fof-prepared-items', JSON.stringify([...checkedItems]));
+    return;
+  }
+  if (button.dataset.category) {
+    category = button.dataset.category;
+    menu();
+    window.scrollTo(0, 0);
+    app.querySelector(`[data-category="${category}"]`)?.focus({ preventScroll: true });
+    return;
+  }
+  if (button.dataset.adminTab) {
+    if (button.dataset.adminTab === 'history' && adminTab !== 'history') {
+      historyPreset = 'today';
+      historyOrders = null;
+    }
+    adminTab = button.dataset.adminTab;
+    adminPage = 0;
+    showAdmin();
+    if (adminTab === 'history') loadHistory();
+    return app.querySelector(`[data-admin-tab="${adminTab}"]`)?.focus();
+  }
+  if (button.dataset.manual) {
+    const modal = document.querySelector('#manual-order');
+    const id = button.dataset.manual;
+    const params = new URLSearchParams({ novo: '', sessao: crypto.randomUUID() });
+    if (id !== 'new') params.set('pedido', id);
+    modal.querySelector('iframe').src = '/admin?' + params;
+    modal.showModal();
+    return;
+  }
+  if (button.dataset.page) {
+    adminPage += Number(button.dataset.page);
+    return showAdmin();
+  }
+  if (button.dataset.details) return showOrderDetails(button.dataset.details);
+  if (button.dataset.dining) {
+    dining = button.dataset.dining;
+    return showStep('menu');
+  }
+  if (button.dataset.step) return showStep(button.dataset.step);
+  if (linePlus || lineMinus) {
+    const key = linePlus || lineMinus;
+    changeCart(key, linePlus ? 1 : -1);
+    showBasket();
+    const direction = linePlus ? 'linePlus' : 'lineMinus';
+    const replacement = [...app.querySelectorAll('.stepper button')].find(control => control.dataset[direction] === key);
+    (replacement ?? app.querySelector('[data-step="menu"]'))?.focus({ preventScroll: true });
+    return;
+  }
+  if (action === 'new') {
+    return resetOrder();
+  }
+  if (action === 'simulate' || action === 'cancel') {
+    return runAction(button, async () => {
+      updateOrder(await api('/api/orders/' + order.id + '/' + action, { status }));
+    });
+  }
+  if (id && admin) {
+    await runAction(button, () => api('/api/orders/' + id + '/prepare', { status: 'delivered' }));
+    await refreshAdmin();
+  }
+});
+document.addEventListener('pointerdown', schedulePaymentReset);
+document.addEventListener('keydown', schedulePaymentReset);
+document.addEventListener('click', event => {
+  if (admin || manual || step !== 'welcome' || !app.querySelector('.welcome') || event.target.closest('#nav')) return;
+  event.preventDefault();
+  showStep('dining');
+});
+
+function showKeyboard() {
+  const keyboard = app.querySelector('.name-keyboard');
+  if (!keyboard || !keyboard.hidden) return;
+  const rows = ['QWERTYUIOP', 'ASDFGHJKL', 'ZXCVBNM'];
+  keyboard.innerHTML = rows.map(row => `<div>${[...row].map(key =>
+    `<button type="button" data-keyboard-key="${key}">${key}</button>`).join('')}</div>`).join('') +
+    '<div><button type="button" data-keyboard-key=" ">Espaço</button><button type="button" data-keyboard-key="done">Concluir</button><button type="button" data-keyboard-key="erase" aria-label="Apagar caractere">⌫</button></div>';
+  keyboard.hidden = false;
+}
+app.addEventListener('focusin', event => { if (event.target.id === 'customer') showKeyboard(); });
+app.addEventListener('keydown', event => {
+  if (manual || event.target.id !== 'customer' || event.ctrlKey || event.metaKey || event.altKey) return;
+  const key = event.key === 'Backspace' ? 'erase' : /^[a-z ]$/i.test(event.key) ? event.key : null;
+  if (!key) return;
+  event.preventDefault();
+  typeCustomerKey(key);
+});
+app.addEventListener('pointerdown', event => {
+  if (event.target.closest('[data-keyboard-key]')) event.preventDefault();
+});
+function typeCustomerKey(key) {
+  const input = app.querySelector('#customer');
+  const keyboard = app.querySelector('.name-keyboard');
+  if (key === 'done') {
+    keyboard.hidden = true;
+    return app.querySelector('#review button.primary').focus();
+  }
+  const start = input.selectionStart;
+  const end = input.selectionEnd;
+  if (key === 'erase') input.setRangeText('', start === end ? Math.max(0, start - 1) : start, end, 'end');
+  else if (input.value.length - (end - start) < input.maxLength) input.setRangeText(key, start, end, 'end');
+  customer = input.value;
+}
+
+app.addEventListener('change', async event => {
+  const input = event.target;
+  if (input.id === 'stock-category') {
+    stockFilter = input.value;
+    showAdmin();
+    document.querySelector('#stock-category')?.focus();
+  }
+  if (!input.dataset.stock) return;
+  const available = input.checked;
+  const id = input.dataset.stock;
+  if (inFlight) {
+    input.checked = !available;
+    return;
+  }
+  await runAction(input, async () => {
+    try {
+      await api('/api/admin/products/' + id, { available });
+      products.find(product => product.id === id).available = available;
+    } catch (error) {
+      input.checked = !available;
+      throw error;
+    }
+  });
+});
+
+if (admin) {
+  document.body.classList.add('store-admin');
+  setInterval(updateClocks, 1000);
+  document.querySelector('#manual-order').addEventListener('close', event => {
+    event.target.querySelector('iframe').removeAttribute('src');
+    refreshAdmin();
+    if (adminTab === 'history') loadHistory();
+  });
+  const fontControls = document.querySelector('#admin-font-controls');
+  const smaller = fontControls.querySelector('[data-font-step="-1"]');
+  const larger = fontControls.querySelector('[data-font-step="1"]');
+  const maxFontLevel = 4;
+  let fontLevel = Math.min(maxFontLevel, Math.max(0, parseInt(localStorage.getItem('fof-admin-font'), 10) || 0));
+  function updateFont() {
+    document.documentElement.dataset.adminFont = fontLevel;
+    smaller.disabled = fontLevel === 0;
+    larger.disabled = fontLevel === maxFontLevel;
+  }
+  updateFont();
+  fontControls.hidden = false;
+  fontControls.addEventListener('click', event => {
+    const button = event.target.closest('[data-font-step]');
+    if (!button) return;
+    fontLevel = Math.min(maxFontLevel, Math.max(0, fontLevel + Number(button.dataset.fontStep)));
+    localStorage.setItem('fof-admin-font', String(fontLevel));
+    updateFont();
+    if (button.disabled) (button === larger ? smaller : larger).focus();
+    if (adminTab !== 'stock' && !document.querySelector('dialog[open]')) showAdmin();
+  });
+  window.addEventListener('resize', () => {
+    if (adminTab !== 'stock' && !document.querySelector('dialog[open]')) showAdmin();
+  });
+  const link = document.querySelector('#nav');
+  link.href = '/';
+  link.textContent = 'Voltar ao totem';
+  await refreshAdmin();
+} else {
+  document.body.classList.add('customer-kiosk');
+  if (manual) {
+    if (window.parent !== window) document.body.classList.add('manual-embedded');
+    const link = document.querySelector('#nav');
+    link.href = '/admin';
+    link.textContent = 'Voltar ao painel';
+  }
+  try {
+    const data = await readCatalog();
+    setMode(data.mode);
+    showStep(manual ? 'dining' : 'welcome');
+    const id = (manual && new URLSearchParams(location.search).get('pedido')) || sessionStorage.getItem(draftKey);
+    if (id) updateOrder(await api('/api/orders/' + id));
+    else if (saved(checkoutKey)) await submitCheckout(saved(checkoutKey));
+  } catch (error) {
+    message(error.message || 'Não foi possível abrir o totem.');
+  }
+  setInterval(async () => {
+    if (order || inFlight || app.querySelector('dialog[open], .name-keyboard:not([hidden])') || !['menu', 'review', 'pay'].includes(step)) return;
+    try {
+      const { changed } = await readCatalog();
+      if (changed && !order && !inFlight) {
+        if (step === 'menu') menu();
+        if (['review', 'pay'].includes(step)) showBasket();
+      }
+    } catch {
+      // Checkout still checks current availability on the server.
+    }
+  }, 3000);
+}
