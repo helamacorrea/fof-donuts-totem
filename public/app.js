@@ -207,6 +207,7 @@ function chooseProduct(id) {
   sheet.innerHTML = `<form id="customize" data-product-id="${id}">
     <div class="sheet-heading product-sheet-heading"><div>${foodImage(product.image)}<h2 id="product-title">${escapeHtml(product.name)}</h2></div>
       <button type="button" class="secondary" data-close-sheet aria-label="Fechar">×</button></div>
+    <div class="product-sheet-content">
     ${product.description ? `<p class="product-sheet-description">${escapeHtml(product.description)}</p>` : ''}
     ${removable.length ? `<fieldset><legend>Desmarque o que quiser retirar</legend>
       <div class="sheet-ingredients">${removable.map(name => `<label><input type="checkbox" name="keep" value="${escapeHtml(name)}" checked> ${escapeHtml(name)}</label>`).join('')}</div></fieldset>` : ''}
@@ -218,7 +219,7 @@ function chooseProduct(id) {
       `<label><input type="radio" name="extra-drink" value="${key}" required> ${name}</label>`).join('')}</fieldset>` : ''}
     ${drinks ? `<fieldset><legend>Escolha o refrigerante</legend>${Object.entries(softDrinks).map(([key, name]) =>
       `<label><input type="radio" name="drink" value="${key}" required> ${name}</label>`).join('')}</fieldset>` : ''}
-    <button class="primary">Adicionar ao pedido</button></form>`;
+    </div><div class="product-sheet-footer"><button class="primary">Adicionar ao pedido</button></div></form>`;
   sheet.showModal();
 }
 function showBasket() {
