@@ -255,7 +255,9 @@ function showBasket() {
     ${blocked ? `<p role="status">${blocked}</p>` : ''}
     <form id="review" autocomplete="off">
       <label for="customer">Seu nome</label>
-      <input id="customer" name="customer" maxlength="60" autocomplete="off" spellcheck="false" ${manual ? 'required' : 'inputmode="none" readonly'} placeholder="Como podemos chamar você?" value="${escapeHtml(customer)}">
+      <input id="customer" name="customer" maxlength="60" autocomplete="off" spellcheck="false" aria-required="true"
+        ${manual ? '' : 'inputmode="none" readonly'} placeholder="Como podemos chamar você?" value="${escapeHtml(customer)}">
+      <p id="customer-error" class="field-error" role="alert" hidden>Informe seu nome para continuar.</p>
       ${manual ? contactFields(customerContact) : ''}
       ${manual ? '' : '<div class="name-keyboard" aria-label="Teclado virtual" hidden></div>'}
       <button class="primary" ${chosen.length && !blocked ? '' : 'disabled'}>Continuar para pagamento →</button>
@@ -678,8 +680,16 @@ async function refreshAdmin() {
   }
 }
 
+function updateCustomer(input) {
+  customer = input.value;
+  if (customer.trim() && input.hasAttribute('aria-invalid')) {
+    input.removeAttribute('aria-invalid');
+    input.removeAttribute('aria-describedby');
+    app.querySelector('#customer-error').hidden = true;
+  }
+}
 app.addEventListener('input', event => {
-  if (event.target.name === 'customer') customer = event.target.value;
+  if (event.target.name === 'customer') updateCustomer(event.target);
   if (manual && ['cpf', 'phone'].includes(event.target.name)) customerContact[event.target.name] = event.target.value;
 });
 app.addEventListener('submit', event => {
@@ -752,7 +762,14 @@ app.addEventListener('submit', event => {
     loadHistory();
   } else if (form.id === 'review') {
     customer = customer.trim();
-    if (!customer) return message('Informe seu nome para continuar.');
+    if (!customer) {
+      const input = form.elements.customer;
+      input.setAttribute('aria-invalid', 'true');
+      input.setAttribute('aria-describedby', 'customer-error');
+      form.querySelector('#customer-error').hidden = false;
+      input.focus();
+      return;
+    }
     message();
     showStep('pay');
   } else if (form.id === 'checkout' && selected) {
@@ -967,7 +984,7 @@ function typeCustomerKey(key) {
   const end = input.selectionEnd;
   if (key === 'erase') input.setRangeText('', start === end ? Math.max(0, start - 1) : start, end, 'end');
   else if (input.value.length - (end - start) < input.maxLength) input.setRangeText(key, start, end, 'end');
-  customer = input.value;
+  updateCustomer(input);
 }
 
 app.addEventListener('change', async event => {
