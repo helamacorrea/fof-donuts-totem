@@ -22,7 +22,13 @@ O totem tem abas para xis, hambúrgueres, donuts, batatas e bebidas. O preço do
 3. Copie `.env.example` para `.env`, selecione `PAYMENT_MODE=sandbox` e preencha `MP_ACCESS_TOKEN` localmente. Use `MP_TERMINAL_ID=NEWLAND_N950__SBX0000001` para o dispositivo virtual documentado. Reinicie o servidor após salvar.
 4. Repita o fluxo no totem. Os botões de simulação disparam os eventos do sandbox. O backend consulta a Orders API a cada três segundos durante o pagamento e aumenta o intervalo após erros temporários. Essa validação por polling usa somente conexões de saída e pode ser executada sem túnel ou webhook.
 
-O terminal virtual pode ser usado antes da chegada da maquininha. As duas configurações têm bancos SQLite separados na pasta `data/`. Se o servidor reiniciar, ele retoma as cobranças pendentes do modo ativo. Uma cobrança em conferência bloqueia uma nova tentativa até que o resultado seja verificado.
+Os modos `mock`, `sandbox` e `production` têm bancos SQLite separados na pasta `data/`. Se o servidor reiniciar, ele retoma as cobranças pendentes do modo ativo. Uma cobrança em conferência bloqueia uma nova tentativa até que o resultado seja verificado.
+
+## Usar a Point física
+
+Ative as credenciais de produção da aplicação Point em **Suas integrações**. Configure `MP_PRODUCTION_ACCESS_TOKEN` e `MP_PRODUCTION_TERMINAL_ID` no `.env` local, com a credencial da conta real e o ID do terminal associado à loja e ao caixa em modo PDV. Depois, selecione `PAYMENT_MODE=production` e reinicie. Nesse modo, a opção de simular resultados fica indisponível.
+
+O modo de produção usa `data/production.sqlite`. Alterações locais do catálogo feitas nos modos de teste também ficam nos respectivos bancos. A consulta de status neste projeto continua por polling. Consulte a [lista de requisitos de produção do Mercado Pago](https://www.mercadopago.com.br/developers/pt/docs/mp-point/go-to-production), que inclui configurar webhooks.
 
 Por padrão, o servidor escuta apenas em `127.0.0.1`. Para acessar o painel de outro dispositivo no mesmo Wi-Fi, configure `HOST=0.0.0.0` e uma `ADMIN_PASSWORD` exclusiva de pelo menos 12 caracteres no `.env`. Reinicie o servidor e abra `http://IP-DO-COMPUTADOR:3000/admin`, ajustando a porta à sua configuração. O acesso usa HTTP e é destinado a uma rede local confiável. A implantação ainda precisa configurar a Point física. A função `applyProviderOrder` concentra a atualização de pagamento para a futura integração de webhooks.
 

@@ -31,7 +31,7 @@ const descriptions = {
   canceled: 'Você pode tentar novamente com este mesmo pedido.',
   expired: 'Escolha uma forma de pagamento para gerar outra cobrança.',
   review: 'Chame a equipe para conferir o pagamento na maquininha.',
-  error: 'Confira as credenciais de teste do Mercado Pago antes de tentar novamente.'
+  error: 'Peça à equipe para conferir a configuração da maquininha antes de tentar novamente.'
 };
 const active = status => ['queued', 'pending', 'canceling'].includes(status);
 const escapeHtml = value => String(value).replace(/[&<>"']/g, char => ({
@@ -85,7 +85,7 @@ function message(text = '') {
   notice.hidden = !text;
 }
 function setMode(mode) {
-  modeLabel.textContent = mode === 'sandbox' ? 'Sandbox Mercado Pago' : 'Simulação local';
+  modeLabel.textContent = { sandbox: 'Sandbox Mercado Pago', production: 'Mercado Pago · Produção', mock: 'Simulação local' }[mode];
 }
 function choices(disabled = false, cash = false) {
   return '<div class="payment-options">' +

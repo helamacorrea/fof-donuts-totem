@@ -78,12 +78,21 @@ async function login(req, res, ip) {
     'Set-Cookie': `${sessionCookie}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${sessionSeconds}`
   }).end();
 }
-const terminal = process.env.MP_TERMINAL_ID || 'NEWLAND_N950__SBX0000001';
-if (!['mock', 'sandbox'].includes(mode)) throw new Error('Use PAYMENT_MODE=mock ou sandbox.');
+const production = mode === 'production';
+const terminal = production ? process.env.MP_PRODUCTION_TERMINAL_ID :
+  process.env.MP_TERMINAL_ID || 'NEWLAND_N950__SBX0000001';
+if (!['mock', 'sandbox', 'production'].includes(mode)) throw new Error('Use PAYMENT_MODE=mock, sandbox ou production.');
 if (mode === 'sandbox' && !/^[A-Z0-9_]+__SBX0000001$/.test(terminal)) {
   throw new Error('Esta versão usa apenas o terminal virtual do Mercado Pago.');
 }
-const provider = mode === 'sandbox' ? mercadoPago(process.env.MP_ACCESS_TOKEN, logPayment) : null;
+const accessToken = production ? process.env.MP_PRODUCTION_ACCESS_TOKEN : process.env.MP_ACCESS_TOKEN;
+if (production && (!accessToken?.trim() || accessToken === process.env.MP_ACCESS_TOKEN)) {
+  throw new Error('Configure MP_PRODUCTION_ACCESS_TOKEN com a credencial de produção.');
+}
+if (production && (!/^[A-Z0-9_]+__[A-Z0-9-]+$/i.test(terminal ?? '') || /__SBX/i.test(terminal))) {
+  throw new Error('Configure MP_PRODUCTION_TERMINAL_ID com o ID da Point física.');
+}
+const provider = mode === 'mock' ? null : mercadoPago(accessToken, logPayment);
 
 mkdirSync('data', { recursive: true });
 let logUnavailable = false;
@@ -196,7 +205,7 @@ const publicOrder = row => {
     paidAt: row.paid_at ?? (attempt.status === 'paid' ? Math.max(row.created_at, attempt.next_at - 3000) : null),
     deliveredAt: row.delivered_at,
     preparation: row.preparation, payment: { requestId: attempt.request_id, method: attempt.method, status: attempt.status,
-      terminalStatus: attempt.provider_status, canSimulate: !!attempt.provider_id && attempt.status === 'pending' }
+      terminalStatus: attempt.provider_status, canSimulate: !production && !!attempt.provider_id && attempt.status === 'pending' }
   };
 };
 
@@ -637,6 +646,7 @@ createServer(async (req, res) => {
         .run(randomUUID(), Date.now(), attempt.id);
     }
     if (action === 'simulate') {
+      requireInput(!production, 'Simulação disponível apenas em ambiente de teste.', 403);
       requireInput(attempt.status === 'pending' && attempt.provider_id, 'Aguarde a criação da cobrança.', 409);
       requireInput(['processed', 'failed', 'expired'].includes(body.status), 'Resultado inválido.');
       logPayment('simulation_requested', attempt, { requestedStatus: body.status });
