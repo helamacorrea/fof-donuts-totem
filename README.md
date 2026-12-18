@@ -11,7 +11,9 @@ npm start
 
 Abra o endereço informado pelo servidor e acrescente `/admin` em outra aba para abrir o painel da loja. Sem um `.env`, o modo padrão é **Simulação local**, na porta 3000. Escolha um produto, informe o nome, envie uma cobrança e use os botões de simulação para aprovar, recusar ou expirar. Um pedido pago entra em **Em preparo** e pode ser marcado como **Entregue** diretamente.
 
-O totem tem abas para xis, hambúrgueres, donuts, batatas, bebidas e o item fictício de R$ 1. O preço dos donuts é aplicado automaticamente pela quantidade de sabores no carrinho, em grupos de até quatro. Em **Disponibilidade**, a equipe pode pausar um produto. O totem atualiza o cardápio durante a navegação e o backend impede gerar cobranças para itens pausados.
+No Windows, também é possível clicar duas vezes em **Iniciar Totem.bat** para rodar `npm start`. Na primeira execução, ele cria o atalho **Totem Fof Donuts** com ícone na mesma pasta. Abra o painel acrescentando `/admin` ao endereço informado no terminal.
+
+O totem tem abas para xis, hambúrgueres, donuts, batatas e bebidas. O preço dos donuts é aplicado automaticamente pela quantidade de sabores no carrinho, em grupos de até quatro. Em **Produtos**, a equipe pode pausar um produto. O totem atualiza o cardápio durante a navegação e o backend impede gerar cobranças para itens pausados.
 
 ## Testar com o Mercado Pago
 

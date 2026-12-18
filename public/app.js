@@ -1,4 +1,4 @@
-import { categories, products as defaultProducts, donutPrices, priceCart, isDonut, isSoftDrink, softDrinks,
+import { categories as defaultCategories, products as defaultProducts, donutPrices, priceCart, isDonut, isSoftDrink, softDrinks,
   ingredients, abbreviations, customizationLabel } from './catalog.mjs';
 
 const app = document.querySelector('#app');
@@ -42,12 +42,13 @@ const draftKey = manual ? 'fof-manual-order' + manualSession : 'fof-order-draft'
 const checkoutKey = manual ? 'fof-manual-checkout' + manualSession : 'fof-checkout-request';
 const retryKey = manual ? 'fof-manual-retry' + manualSession : 'fof-retry-request';
 let products = [];
+let categories = defaultCategories;
 const knownProducts = new Map();
 let bestSellers = [];
 let category = 'recommended';
 const categoryPhotos = {
   recommended: 'fof-burger', xis: 'x-salada', burgers: 'bacon-burger',
-  donuts: 'rosa', fries: 'fries', drinks: 'cola-can', test: 'rosa'
+  donuts: 'rosa', fries: 'fries', drinks: 'cola-can'
 };
 const suggestedProducts = ['x-bacon', 'x-salada', 'rosa', 'oreo', 'ouro-branco', 'refri-lata'];
 let adminTab = 'preparing';
@@ -99,8 +100,8 @@ function showStep(next) {
   window.scrollTo(0, 0);
   if (next === 'welcome') {
     app.innerHTML = `<section class="welcome">
-      <div class="welcome-copy"><h1>Seu pedido<br> do seu jeito<span>.</span></h1>
-      <button class="primary" data-step="dining">Toque para começar <span aria-hidden="true">→</span></button></div>
+      <div class="welcome-copy"><h1>Faça seu pedido aqui<span>.</span></h1>
+      <button class="primary" data-step="dining">Toque para iniciar o pedido <span aria-hidden="true">→</span></button></div>
       <div class="welcome-photo" role="img" aria-label="Donuts e hambúrguer Fof">${foodImage('fof-burger')}</div>
     </section>`;
   } else if (next === 'dining') {
@@ -118,6 +119,7 @@ function showStep(next) {
   app.querySelector('h1')?.focus({ preventScroll: true });
 }
 function menu() {
+  if (category !== 'recommended' && !Object.hasOwn(categories, category)) category = 'recommended';
   const recommended = category === 'recommended';
   const navigation = { recommended: 'Recomendados', ...categories };
   const choices = recommended
@@ -128,11 +130,11 @@ function menu() {
   app.innerHTML = `
     <div class="kiosk">
       <nav class="kiosk-sidebar" aria-label="Categorias do cardápio">${Object.entries(navigation).map(([id, label]) =>
-        `<button data-category="${id}" aria-pressed="${id === category}">${foodImage(categoryPhotos[id])}
-          <span>${label}</span></button>`).join('')}</nav>
+        `<button data-category="${id}" aria-pressed="${id === category}">${foodImage(categoryPhotos[id] ?? products.find(p => p.category === id)?.image)}
+          <span>${escapeHtml(label)}</span></button>`).join('')}</nav>
       <section aria-labelledby="menu-title">
         <div class="intro"><button class="secondary" data-step="dining">‹ ${diningLabels[dining]}</button>
-          <h1 id="menu-title">${navigation[category]}<span>.</span></h1></div>
+          <h1 id="menu-title">${escapeHtml(navigation[category])}<span>.</span></h1></div>
         ${recommended && bestSellers.length ? '<p class="recommendation-note">Mais pedidos e sugestões da casa</p>' : ''}
         ${category === 'donuts' ? `<p class="packs">${donutPrices.slice(1).map((price, i) =>
           `<span>${i + 1} ${i === 0 ? 'donut' : 'donuts'} <strong>${money(price)}</strong></span>`).join('')}</p>` : ''}
@@ -203,8 +205,9 @@ function chooseProduct(id) {
   if (!removable.length && !drinks && !extras.length) return addProduct(id);
   const sheet = document.querySelector('#product-options');
   sheet.innerHTML = `<form id="customize" data-product-id="${id}">
-    <div class="sheet-heading"><h2 id="product-title">${escapeHtml(product.name)}</h2>
+    <div class="sheet-heading product-sheet-heading"><div>${foodImage(product.image)}<h2 id="product-title">${escapeHtml(product.name)}</h2></div>
       <button type="button" class="secondary" data-close-sheet aria-label="Fechar">×</button></div>
+    ${product.description ? `<p class="product-sheet-description">${escapeHtml(product.description)}</p>` : ''}
     ${removable.length ? `<fieldset><legend>Desmarque o que quiser retirar</legend>
       <div class="sheet-ingredients">${removable.map(name => `<label><input type="checkbox" name="keep" value="${escapeHtml(name)}" checked> ${escapeHtml(name)}</label>`).join('')}</div></fieldset>` : ''}
     ${extras.length ? `<fieldset><legend>Algo a mais?</legend><div class="sheet-extras">${extras.map(extra => `
@@ -423,6 +426,7 @@ function localDay(date) {
   return [date.getFullYear(), date.getMonth() + 1, date.getDate()].map(part => String(part).padStart(2, '0')).join('-');
 }
 let historyOrders = null;
+let historyArchived = false;
 let historyRequest = 0;
 function renderHistory() {
   const orders = historyOrders ?? [];
@@ -430,28 +434,33 @@ function renderHistory() {
   const total = paid.reduce((sum, order) => sum + order.cents, 0);
   const durations = orders.map(preparationTime).filter(time => time !== null);
   const average = durations.length ? formatDuration(durations.reduce((sum, time) => sum + time, 0) / durations.length) : '—';
-  return `<nav class="category-nav history-presets" aria-label="Período do histórico">${Object.entries(historyPresets).map(([id, label]) =>
+  return `<nav class="category-nav history-presets" aria-label="Arquivamento do histórico">
+    <button type="button" data-history-archive-view="0" aria-pressed="${!historyArchived}">Pedidos</button>
+    <button type="button" data-history-archive-view="1" aria-pressed="${historyArchived}">Arquivados</button></nav>
+    <nav class="category-nav history-presets" aria-label="Período do histórico">${Object.entries(historyPresets).map(([id, label]) =>
     `<button type="button" data-history-preset="${id}" aria-pressed="${historyPreset === id}">${label}</button>`).join('')}</nav>
     ${historyPreset === 'custom' ? `<form id="history-period" class="history-period">
     <label>De <input type="date" name="from" value="${escapeHtml(historyPeriod.from)}"></label>
     <label>Até <input type="date" name="to" value="${escapeHtml(historyPeriod.to)}"></label>
     <button class="primary">Filtrar</button></form>` : ''}
     ${historyOrders === null ? '<p role="status">Carregando histórico…</p>' : `
-    <p class="history-summary"><strong>${orders.length}</strong> pedidos · <strong>${paid.length}</strong> pagos ·
-      <strong>${money(total)}</strong> recebido · Tempo médio de preparo <strong>${average}</strong></p>
+    ${historyArchived ? '' : `<p class="history-summary"><strong>${orders.length}</strong> pedidos · <strong>${paid.length}</strong> pagos ·
+      <strong>${money(total)}</strong> recebido · Tempo médio de preparo <strong>${average}</strong></p>`}
     ${orders.length ? `<div class="history-table"><table><thead><tr><th>Data</th><th>Cliente</th><th>Pagamento</th><th>Total</th><th>Tempo de preparo</th><th></th></tr></thead>
       <tbody>${orders.map(order => {
         const duration = preparationTime(order);
         return `<tr><td>${localDate.format(order.createdAt)}</td><td>${escapeHtml(order.customer)}</td>
           <td>${methods[order.payment.method]} · ${labels[order.payment.status]}</td><td>${money(order.cents)}</td>
           <td>${duration === null ? '—' : formatDuration(duration)}</td>
-          <td><button class="secondary" data-details="${order.id}" aria-label="Detalhes de ${escapeHtml(order.customer)}">Detalhes</button></td></tr>`;
+          <td class="history-actions"><button class="secondary" data-details="${order.id}" aria-label="Detalhes de ${escapeHtml(order.customer)}">Detalhes</button>
+            <button class="secondary" data-archive-order="${order.id}">${historyArchived ? 'Restaurar' : 'Arquivar'}</button></td></tr>`;
       }).join('')}</tbody></table></div>`
       : '<p>Nenhum pedido no período.</p>'}`}`;
 }
 async function loadHistory() {
   const request = ++historyRequest;
   const params = new URLSearchParams();
+  if (historyArchived) params.set('archived', '1');
   let { from, to } = historyPeriod;
   if (historyPreset !== 'custom') {
     const days = { today: 1, week: 7, month: 30 }[historyPreset];
@@ -500,10 +509,11 @@ function showAdmin() {
       <span>${adminPage + 1} / ${pages}</span>
       <button data-page="1" aria-label="Próxima página" ${adminPage + 1 < pages ? '' : 'disabled'}>›</button>
     </div>` : ''}</div>
-    ${adminTab === 'stock' ? `<div class="stock-toolbar"><button class="secondary" data-edit-product="new">+ Novo produto</button>
+    ${adminTab === 'stock' ? `<div class="stock-toolbar"><button class="secondary" data-edit-product="new" ${Object.keys(categories).length ? '' : 'disabled'}>+ Novo produto</button>
+      <button class="secondary" data-manage-categories>Categorias</button>
       <label for="stock-category">Categoria</label>
       <select id="stock-category"><option value="all">Todas</option>${Object.entries(categories).map(([id, label]) =>
-        `<option value="${id}" ${stockFilter === id ? 'selected' : ''}>${label}</option>`).join('')}</select></div>
+        `<option value="${id}" ${stockFilter === id ? 'selected' : ''}>${escapeHtml(label)}</option>`).join('')}</select></div>
       <div class="stock-list">${products.filter(p => stockFilter === 'all' || stockFilter === p.category).map(p =>
         `<article class="stock-product">
           <button type="button" class="stock-edit" data-edit-product="${p.id}" aria-label="Editar ${escapeHtml(p.name)}">
@@ -527,7 +537,8 @@ function showAdmin() {
           ${adminTab === 'preparing' ? `<button class="deliver" data-id="${order.id}" aria-label="Marcar pedido de ${escapeHtml(order.customer)} como entregue">Entregue</button>` : ''}
         </div></article>`).join('')}</div>`
     : '<p class="muted">Nenhum pedido nesta etapa.</p>'}
-    <dialog id="order-details"></dialog><dialog id="product-editor" aria-labelledby="product-editor-title"></dialog>`;
+    <dialog id="order-details"></dialog><dialog id="product-editor" aria-labelledby="product-editor-title"></dialog>
+    <dialog id="category-editor" aria-labelledby="category-editor-title"></dialog>`;
   const itemLists = [...app.querySelectorAll('.queue-card ul')];
   // Measure the wrapped text at full width before deciding which lists need two columns.
   const longLists = itemLists.filter(list => list.getBoundingClientRect().height > 88);
@@ -562,6 +573,36 @@ async function showOrderDetails(id) {
     contact.textContent = error.message;
   }
 }
+function showCategoryEditor() {
+  const dialog = app.querySelector('#category-editor');
+  dialog.innerHTML = `<div class="sheet-heading"><h2 id="category-editor-title">Categorias</h2>
+    <button class="secondary" type="button" data-close-editor aria-label="Fechar">×</button></div>
+    <form id="create-category"><label>Nome da categoria<input name="name" maxlength="40" required></label>
+      <button class="primary">Criar categoria</button></form>
+    <p class="editor-message" role="status"></p>
+    <ul class="category-editor-list">${Object.entries(categories).map(([id, label]) => {
+      const count = products.filter(product => product.category === id).length;
+      return `<li><span><strong>${escapeHtml(label)}</strong> · ${count} ${count === 1 ? 'produto' : 'produtos'}</span>
+        <button class="secondary" type="button" data-delete-category="${id}" aria-label="Excluir categoria ${escapeHtml(label)}">Excluir</button></li>`;
+    }).join('')}</ul>`;
+  if (!dialog.open) {
+    dialog.addEventListener('close', refreshAdmin, { once: true });
+    dialog.showModal();
+  }
+}
+async function changeCategory(button, work) {
+  await runAction(button, async () => {
+    try {
+      await work();
+      await readCatalog();
+      if (app.querySelector('#category-editor')?.open) showCategoryEditor();
+    } catch (error) {
+      const status = app.querySelector('#category-editor .editor-message');
+      if (status) status.textContent = error.message;
+    }
+  });
+}
+
 function showProductEditor(id) {
   const product = products.find(item => item.id === id);
   const dialog = app.querySelector('#product-editor');
@@ -603,10 +644,13 @@ function readPhoto(file) {
 async function readCatalog() {
   const data = await api('/api/catalog');
   const nextBestSellers = data.bestSellers ?? [];
-  const changed = JSON.stringify([products, bestSellers]) !== JSON.stringify([data.products, nextBestSellers]);
+  const nextCategories = data.categories ?? defaultCategories;
+  const changed = JSON.stringify([products, bestSellers, categories]) !== JSON.stringify([data.products, nextBestSellers, nextCategories]);
   products = data.products;
   for (const product of products) knownProducts.set(product.id, product);
   bestSellers = nextBestSellers;
+  categories = nextCategories;
+  if (!Object.hasOwn(categories, stockFilter)) stockFilter = 'all';
   return { changed, mode: data.mode };
 }
 
@@ -618,7 +662,7 @@ async function refreshAdmin() {
     setMode(data.mode);
     document.querySelector('#admin-logout').hidden = !data.authEnabled;
     const addressChanged = adminLanUrl !== (data.adminLanUrl ?? null);
-    const current = JSON.stringify([localDay(new Date()), data.orders, data.paymentQueue, data.preparedItems, products, data.adminLanUrl]);
+    const current = JSON.stringify([localDay(new Date()), data.orders, data.paymentQueue, data.preparedItems, products, categories, data.adminLanUrl]);
     if (snapshot !== current && !inFlight && !document.querySelector('dialog[open]')) {
       snapshot = current;
       adminOrders = data.orders;
@@ -642,6 +686,10 @@ app.addEventListener('submit', event => {
   if (event.target.method === 'dialog') return;
   event.preventDefault();
   const form = event.target;
+  if (form.id === 'create-category') {
+    const name = new FormData(form).get('name');
+    return changeCategory(event.submitter, () => api('/api/admin/categories', { name }));
+  }
   if (form.dataset.contactOrder) {
     const values = new FormData(form);
     const status = form.querySelector('[role="status"]');
@@ -742,7 +790,27 @@ app.addEventListener('click', async event => {
     return;
   }
   if (!button) return;
+  if (button.dataset.historyArchiveView !== undefined) {
+    historyArchived = button.dataset.historyArchiveView === '1';
+    historyOrders = null;
+    showAdmin();
+    return loadHistory();
+  }
+  if (button.dataset.archiveOrder) {
+    await runAction(button, () => api('/api/admin/orders/' + button.dataset.archiveOrder + '/archive', { archived: !historyArchived }));
+    return loadHistory();
+  }
   if (button.hasAttribute('data-close-editor')) return button.closest('dialog').close();
+  if (button.hasAttribute('data-manage-categories')) return showCategoryEditor();
+  if (button.dataset.deleteCategory) {
+    const id = button.dataset.deleteCategory;
+    if (products.some(product => product.category === id)) {
+      button.closest('dialog').querySelector('.editor-message').textContent = 'Mova ou exclua os produtos desta categoria antes de removê-la.';
+      return;
+    }
+    if (!window.confirm(`Excluir a categoria “${categories[id]}”?`)) return;
+    return changeCategory(button, () => api('/api/admin/categories/' + id, {}, 'DELETE'));
+  }
   if (button.dataset.editProduct) return showProductEditor(button.dataset.editProduct);
   if (button.dataset.deleteProduct) {
     const id = button.dataset.deleteProduct;
@@ -796,6 +864,7 @@ app.addEventListener('click', async event => {
   if (button.dataset.adminTab) {
     if (button.dataset.adminTab === 'history' && adminTab !== 'history') {
       historyPreset = 'today';
+      historyArchived = false;
       historyOrders = null;
     }
     adminTab = button.dataset.adminTab;
@@ -862,7 +931,7 @@ document.addEventListener('click', event => {
   pressedBackdrop = null;
 });
 document.addEventListener('click', event => {
-  if (admin || manual || step !== 'welcome' || !app.querySelector('.welcome') || event.target.closest('#nav')) return;
+  if (admin || manual || step !== 'welcome' || !app.querySelector('.welcome')) return;
   event.preventDefault();
   showStep('dining');
 });
@@ -989,17 +1058,11 @@ if (admin) {
   window.addEventListener('resize', () => {
     if (adminTab !== 'stock' && !document.querySelector('dialog[open]')) showAdmin();
   });
-  const link = document.querySelector('#nav');
-  link.href = '/';
-  link.textContent = 'Voltar ao totem';
   await refreshAdmin();
 } else {
   document.body.classList.add('customer-kiosk');
   if (manual) {
     if (window.parent !== window) document.body.classList.add('manual-embedded');
-    const link = document.querySelector('#nav');
-    link.href = '/admin';
-    link.textContent = 'Voltar ao painel';
   }
   try {
     const data = await readCatalog();

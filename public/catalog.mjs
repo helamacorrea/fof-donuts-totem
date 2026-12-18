@@ -1,6 +1,6 @@
 export const categories = {
   xis: 'Xis', burgers: 'Hambúrgueres', donuts: 'Donuts', fries: 'Batatas',
-  drinks: 'Bebidas', test: 'Teste'
+  drinks: 'Bebidas'
 };
 
 const donut = (id, name, topping, filling) =>
@@ -40,7 +40,6 @@ export const products = [
   ['agua-com-gas', 'Água com gás', 400, 'drinks', '', 'water'],
   ['suco-300', 'Suco natural 300 ml', 800, 'drinks', '', 'juice'],
   ['suco-500', 'Suco natural 500 ml', 1000, 'drinks', '', 'juice'],
-  ['teste', 'Donut de teste', 100, 'test', 'Item fictício para testar o pagamento.', 'rosa']
 ].map(([id, name, cents, category, description, image = id]) => ({ id, name, cents, category, description, image }));
 
 export const donutPrices = [0, 1699, 2999, 4499, 5999];

@@ -122,6 +122,7 @@ db.exec(`
     WHERE status IN ('pending', 'canceling', 'review');
   CREATE TABLE IF NOT EXISTS unavailable_products (id TEXT PRIMARY KEY);
   CREATE TABLE IF NOT EXISTS product_changes (id TEXT PRIMARY KEY, product TEXT);
+  CREATE TABLE IF NOT EXISTS category_changes (id TEXT PRIMARY KEY, name TEXT);
   CREATE TABLE IF NOT EXISTS product_photos (id TEXT PRIMARY KEY, mime TEXT NOT NULL, bytes BLOB NOT NULL);
   CREATE TABLE IF NOT EXISTS prepared_items (
     order_id TEXT NOT NULL REFERENCES orders(id), item_index INTEGER NOT NULL,
@@ -132,7 +133,7 @@ if (!db.prepare('PRAGMA table_info(orders)').all().some(column => column.name ==
   db.exec("ALTER TABLE orders ADD COLUMN dining TEXT CHECK (dining IN ('here', 'takeaway'))");
 }
 const orderColumns = db.prepare('PRAGMA table_info(orders)').all();
-for (const column of ['paid_at', 'delivered_at']) {
+for (const column of ['paid_at', 'delivered_at', 'archived_at']) {
   if (!orderColumns.some(field => field.name === column)) db.exec('ALTER TABLE orders ADD COLUMN ' + column + ' INTEGER');
 }
 if (!orderColumns.some(field => field.name === 'source')) {
@@ -165,9 +166,20 @@ function currentProducts() {
   const products = new Map(defaultProducts.map(product => [product.id, product]));
   for (const row of db.prepare('SELECT id, product FROM product_changes ORDER BY rowid').all()) {
     if (row.product === null) products.delete(row.id);
-    else products.set(row.id, JSON.parse(row.product));
+    else {
+      const product = JSON.parse(row.product);
+      if (row.id !== 'teste' && product.category !== 'test') products.set(row.id, product);
+    }
   }
   return products;
+}
+function currentCategories() {
+  const result = new Map(Object.entries(categories));
+  for (const row of db.prepare('SELECT id, name FROM category_changes ORDER BY rowid').all()) {
+    if (row.name === null) result.delete(row.id);
+    else result.set(row.id, row.name);
+  }
+  return result;
 }
 function checkAvailability(lines) {
   const catalog = currentProducts();
@@ -461,7 +473,27 @@ createServer(async (req, res) => {
       const catalog = [...currentProducts().values()].map(product => ({ ...product, available: !excluded.has(product.id) }));
       const eligible = new Set(catalog.filter(product => product.available && product.category !== 'test').map(product => product.id));
       const bestSellers = popular.filter(id => eligible.has(id)).slice(0, 6);
-      return send(res, 200, { products: catalog, bestSellers, mode });
+      return send(res, 200, { products: catalog, categories: Object.fromEntries(currentCategories()), bestSellers, mode });
+    }
+    if (req.method === 'POST' && path === '/api/admin/categories') {
+      const { name } = await jsonBody(req);
+      requireInput(typeof name === 'string' && name.trim().length > 0 && name.trim().length <= 40, 'Informe um nome de até 40 caracteres.');
+      const label = name.trim().replace(/\s+/g, ' ');
+      const comparison = new Intl.Collator('pt-BR', { sensitivity: 'base' });
+      requireInput(!['Recomendados', ...currentCategories().values()].some(value => comparison.compare(value, label) === 0),
+        'Já existe uma categoria com esse nome.', 409);
+      const id = 'cat-' + randomUUID();
+      db.prepare('INSERT INTO category_changes (id, name) VALUES (?, ?)').run(id, label);
+      return send(res, 200, { id, name: label });
+    }
+    const categoryRoute = path.match(/^\/api\/admin\/categories\/([a-z0-9-]+)$/);
+    if (req.method === 'DELETE' && categoryRoute) {
+      const id = categoryRoute[1];
+      requireInput(currentCategories().has(id), 'Categoria não encontrada.', 404);
+      requireInput(![...currentProducts().values()].some(product => product.category === id),
+        'Mova ou exclua os produtos desta categoria antes de removê-la.', 409);
+      db.prepare('INSERT OR REPLACE INTO category_changes (id, name) VALUES (?, NULL)').run(id);
+      return send(res, 200, { id });
     }
     if (req.method === 'GET' && path.startsWith('/photos/')) {
       const id = path.slice('/photos/'.length);
@@ -477,7 +509,7 @@ createServer(async (req, res) => {
       const { name, description, cents, category, image, removableIngredients, photo } = body;
       requireInput(typeof name === 'string' && name.trim().length > 0 && name.trim().length <= 80 &&
         typeof description === 'string' && description.length <= 400 &&
-        Number.isSafeInteger(cents) && cents >= 1 && cents <= 999999 && Object.hasOwn(categories, category) &&
+        Number.isSafeInteger(cents) && cents >= 1 && cents <= 999999 && currentCategories().has(category) &&
         (productImages.has(image) || (image === previous?.image && photoIdPattern.test(image))) &&
         Array.isArray(removableIngredients) && removableIngredients.length <= 16 &&
         removableIngredients.every(ingredient => typeof ingredient === 'string' && ingredient.trim().length > 0 && ingredient.length <= 60),
@@ -541,9 +573,22 @@ createServer(async (req, res) => {
       const start = Number(url.searchParams.get('from') ?? 0);
       const end = Number(url.searchParams.get('to') ?? Date.now() + 1);
       requireInput(Number.isSafeInteger(start) && Number.isSafeInteger(end) && start < end, 'Período inválido.');
-      const orders = db.prepare('SELECT * FROM orders WHERE created_at>=? AND created_at<? ORDER BY created_at DESC')
-        .all(start, end).map(publicOrder);
+      const archived = url.searchParams.get('archived') === '1';
+      const orders = db.prepare(`
+        SELECT * FROM orders WHERE created_at>=? AND created_at<? AND (archived_at IS NOT NULL)=?
+        ORDER BY created_at DESC
+      `).all(start, end, Number(archived)).map(publicOrder);
       return send(res, 200, { orders });
+    }
+    const archiveRoute = path.match(/^\/api\/admin\/orders\/([0-9a-f-]{36})\/archive$/i);
+    if (req.method === 'POST' && archiveRoute) {
+      const id = archiveRoute[1];
+      const { archived } = await jsonBody(req);
+      requireInput(typeof archived === 'boolean', 'Escolha se o pedido deve ser arquivado.');
+      requireInput(findOrder(id), 'Pedido não encontrado.', 404);
+      db.prepare('UPDATE orders SET archived_at=CASE WHEN ? THEN COALESCE(archived_at, ?) ELSE NULL END WHERE id=?')
+        .run(Number(archived), Date.now(), id);
+      return send(res, 200, { archived });
     }
     const contactRoute = path.match(/^\/api\/admin\/orders\/([0-9a-f-]{36})\/contact$/i);
     if (contactRoute && ['GET', 'POST'].includes(req.method)) {
