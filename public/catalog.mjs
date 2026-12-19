@@ -72,9 +72,9 @@ export const donutPrices = [0, 1699, 2999, 4499, 5999];
 export const softDrinks = { coca: 'Coca-Cola', guarana: 'Guaraná' };
 export const isDonut = product => product.category === 'donuts' && product.id !== 'nutella';
 export const isSoftDrink = product => product.id.startsWith('refri-');
-export const ingredients = product => ['xis', 'burgers', 'hotdogs'].includes(product.category)
-  ? product.removableIngredients ?? (product.id.startsWith('hotdog-') ? hotdogToppings :
-    product.description.replace(/\.$/, '').split(/, | e (?=[^,]+$)/).slice(1)) : [];
+export const ingredients = product => product.removableIngredients ?? (['xis', 'burgers', 'hotdogs'].includes(product.category)
+  ? (product.id.startsWith('hotdog-') ? hotdogToppings :
+    product.description.replace(/\.$/, '').split(/, | e (?=[^,]+$)/).slice(1)) : []);
 export const scoopFlavors = ['Chocolate', 'Creme'];
 export const scoopCount = product => product.id === 'cascao-sorvete' ? 2 : 0;
 const acaiExtras = ['Leite condensado', 'Leite em pó', 'Banana', 'Morango', 'Amendoim', 'Granola',
@@ -83,8 +83,41 @@ const acaiExtras = ['Leite condensado', 'Leite em pó', 'Banana', 'Morango', 'Am
 const brownieExtras = [{ name: 'Bola de sorvete', cents: 500 }];
 export const productAdditions = product => product.id === 'acai-400' ? acaiExtras
   : product.id.startsWith('brownie-') ? brownieExtras : [];
+export function productChoiceGroups(product) {
+  if (product.choiceGroups) return product.choiceGroups;
+  const option = name => ({ name, cents: 0 });
+  if (isSoftDrink(product)) return [{ name: 'Escolha o refrigerante', multiple: false, options: Object.values(softDrinks).map(option) }];
+  if (scoopCount(product)) return [1, 2].map(number => ({
+    name: `Sabor da ${number}ª bola`, multiple: false, options: scoopFlavors.map(option)
+  }));
+  const additions = productAdditions(product);
+  return additions.length ? [{ name: 'Adicionais', multiple: true, options: additions }] : [];
+}
+
+export function resolveChoices(product, selections) {
+  const groups = productChoiceGroups(product);
+  if (!Array.isArray(selections) || selections.length !== groups.length) return null;
+  const choices = [];
+  for (const [index, group] of groups.entries()) {
+    const values = selections[index];
+    if (!Array.isArray(values) || (!group.multiple && values.length !== 1) ||
+        new Set(values).size !== values.length || values.some(value => !group.options.some(option => option.name === value))) return null;
+    for (const option of group.options) {
+      if (values.includes(option.name)) choices.push({ group: group.name, ...option });
+    }
+  }
+  return choices;
+}
+
+export function legacySelections(product, line) {
+  if (isSoftDrink(product)) return [[softDrinks[line.drink]]];
+  if (scoopCount(product)) return Array.isArray(line.scoops) ? line.scoops.map(flavor => [flavor]) : null;
+  if (productAdditions(product).length) return [line.additions ?? []];
+  return [];
+}
+
 export function lineUnitCents(line) {
-  return line.cents + (line.nutella ? 400 : 0) + (line.additions ?? []).reduce((sum, option) => sum + option.cents, 0);
+  return line.cents + (line.nutella ? 400 : 0) + [...(line.additions ?? []), ...(line.choices ?? [])].reduce((sum, option) => sum + option.cents, 0);
 }
 export const abbreviations = {
   'hambúrguer': 'hamb', queijo: 'quei', presunto: 'pres', alface: 'alf', tomate: 'tom',
@@ -94,6 +127,7 @@ export const abbreviations = {
 export function customizationLabel(line) {
   return [softDrinks[line.drink], line.nutella && '+ Nutella',
     ...(line.additions ?? []).map(option => '+ ' + option.name), ...(line.scoops ?? []),
+    ...(line.choices ?? []).map(option => option.group + ': ' + option.name),
     ...(line.without ?? []).map(ingredient => 'Sem ' + ingredient)].filter(Boolean).join(' · ');
 }
 

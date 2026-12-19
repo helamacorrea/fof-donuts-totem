@@ -505,8 +505,13 @@ input[type="password"] { width: 100%; min-height: 46px; border: 1px solid var(--
 #product-editor label { display: grid; gap: 4px; }
 #product-editor input, #product-editor textarea, #product-editor select { width: 100%; font: inherit; padding: 6px; }
 .editor-photo { display: grid; grid-template-columns: minmax(80px, 140px) minmax(0, 1fr); gap: 10px; align-items: center; }
+.editor-photo:has([data-photo-preview]:empty) { grid-template-columns: minmax(0, 1fr); }
+.editor-photo [data-photo-preview]:empty { display: none; }
+.editor-photo .remove-product-photo { display: flex; align-items: center; gap: 8px; }
 .editor-photo [data-photo-preview] > img { display: block; width: 100%; aspect-ratio: 1.45; object-fit: cover; border-radius: 8px; }
 .editor-photo [data-photo-preview] .food-image { border-radius: 8px; }
+.choice-group-editor { min-width: 0; margin: 0 0 10px; border: 1px solid var(--line); border-radius: 10px; }
+.choice-group-editor small { display: block; margin-bottom: 8px; }
 .food-upload { background: #fff8ee; overflow: hidden; }
 .food-upload img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .editor-message:empty { display: none; }
@@ -586,6 +591,9 @@ input[type="password"] { width: 100%; min-height: 46px; border: 1px solid var(--
 .history-actions { white-space: nowrap; }
 .sheet-heading button { min-width: 48px; font-size: 1.35rem; }
 .sheet-ingredients, .sheet-extras { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.upsell-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.upsell-actions .primary { flex: 1; width: auto; }
+.sheet-choices { display: grid; grid-template-columns: minmax(0, 1fr); }
 .product-sheet .extra-card {
   display: block; position: relative; overflow: hidden; border: 1px solid var(--line);
   border-radius: 12px; background: #fffaf7; cursor: pointer;

@@ -1,5 +1,5 @@
-import { categories as defaultCategories, products as defaultProducts, donutPrices, priceCart, isDonut, isSoftDrink, softDrinks,
-  ingredients, abbreviations, customizationLabel, productAdditions, scoopCount, scoopFlavors, lineUnitCents } from './catalog.mjs';
+import { categories as defaultCategories, donutPrices, priceCart, isDonut, softDrinks,
+  ingredients, abbreviations, customizationLabel, productChoiceGroups, resolveChoices, legacySelections, lineUnitCents } from './catalog.mjs';
 
 const app = document.querySelector('#app');
 const modeLabel = document.querySelector('#mode');
@@ -64,6 +64,7 @@ let customerContact = { cpf: '', phone: '' };
 let dining;
 let step = 'welcome';
 let cart = new Map();
+let upsellShown = false;
 let order;
 let timer;
 let paymentResetTimer;
@@ -179,7 +180,8 @@ function menu() {
   showBasket();
   fitSidebar(app.querySelector('.kiosk-sidebar'));
 }
-function foodImage(image = 'rosa') {
+function foodImage(image) {
+  if (!image) return '';
   if (/^upload-[0-9a-f-]{36}$/.test(image)) {
     return `<span class="food-image food-upload" aria-hidden="true"><img src="/photos/${image}" alt=""></span>`;
   }
@@ -190,62 +192,103 @@ function cartLines() {
     const options = JSON.parse(key);
     const current = products.find(product => product.id === options.id);
     const product = { ...knownProducts.get(options.id), ...current };
-    const additions = productAdditions(product).filter(option => options.additions?.includes(option.name));
-    return { ...product, ...options, additions, available: orderable(current), quantity, key };
+    const choices = resolveChoices(product, options.selections ?? legacySelections(product, options));
+    return { ...product, ...options, additions: [], drink: null, scoops: [], choices,
+      available: orderable(current) && choices !== null, quantity, key };
   });
 }
 function changeCart(key, delta) {
   const quantity = Math.min(20, (cart.get(key) ?? 0) + delta);
   if (quantity > 0) cart.set(key, quantity);
   else cart.delete(key);
+  if (!cart.size) upsellShown = false;
 }
 function cartKey(id, options = {}) {
-  const { nutella = false, drink = null, without = [], additions = [], scoops = [] } = options;
-  return JSON.stringify({ id, nutella, drink, without, additions, scoops });
+  const { nutella = false, without = [], selections = [] } = options;
+  return JSON.stringify({ id, nutella, without, selections });
 }
-function addProduct(id, options = {}, extras = []) {
+function addProduct(id, options = {}) {
   changeCart(cartKey(id, options), 1);
-  for (const extra of extras) changeCart(cartKey(extra.id, extra), 1);
   if (step === 'menu') {
     menu();
     app.querySelector(`[data-add="${id}"]`)?.focus({ preventScroll: true });
   }
 }
+function choiceFields(product, prefix, extra = false) {
+  return productChoiceGroups(product).map((group, index) =>
+    `<fieldset ${extra ? `data-extra-choices="${product.id}" hidden disabled` : ''}>
+      <legend>${escapeHtml(group.name)}</legend><div class="sheet-choices">${group.options.map(option =>
+        `<label><input type="${group.multiple ? 'checkbox' : 'radio'}" name="${prefix}-${index}"
+          value="${escapeHtml(option.name)}" ${group.multiple ? '' : 'required'}>
+          <span>${escapeHtml(option.name)}${option.cents ? ` <strong>+ ${money(option.cents)}</strong>` : ''}</span></label>`
+      ).join('')}</div></fieldset>`).join('');
+}
+const selectedChoices = (product, values, prefix) =>
+  productChoiceGroups(product).map((_, index) => values.getAll(prefix + '-' + index));
+
 function chooseProduct(id) {
   const product = products.find(p => p.id === id && orderable(p));
   if (!product) return;
   const removable = ingredients(product);
-  const additions = productAdditions(product);
-  const scoops = scoopCount(product);
-  const drinks = isSoftDrink(product);
-  const upsellIds = isDonut(product) ? ['fritas-300g', 'nutella', 'refri-lata']
-    : ['xis', 'burgers'].includes(product.category) ? ['fritas-adicional', 'refri-lata', 'rosa'] : [];
-  const extras = upsellIds.map(extra => products.find(p => p.id === extra && orderable(p))).filter(Boolean);
-  if (!removable.length && !drinks && !extras.length && !additions.length && !scoops) return addProduct(id);
+  const fields = choiceFields(product, 'choice');
+  const extraId = isDonut(product) ? 'nutella'
+    : ['xis', 'burgers'].includes(product.category) ? 'fritas-adicional' : null;
+  const extra = products.find(item => item.id === extraId && orderable(item));
+  if (!removable.length && !extra && !fields) return addProduct(id);
   const sheet = document.querySelector('#product-options');
   sheet.innerHTML = `<form id="customize" data-product-id="${id}">
     <div class="sheet-heading product-sheet-heading"><div>${foodImage(product.image)}<h2 id="product-title">${escapeHtml(product.name)}</h2></div>
       <button type="button" class="secondary" data-close-sheet aria-label="Fechar">×</button></div>
     <div class="product-sheet-content">
     ${product.description ? `<p class="product-sheet-description">${escapeHtml(product.description)}</p>` : ''}
-    ${additions.length ? `<fieldset><legend>Adicionais</legend><div class="sheet-ingredients">${additions.map(option =>
-      `<label><input type="checkbox" name="addition" value="${escapeHtml(option.name)}">
-        <span>${escapeHtml(option.name)} <strong>+ ${money(option.cents)}</strong></span></label>`).join('')}</div></fieldset>` : ''}
-    ${Array.from({ length: scoops }, (_, i) => `<fieldset><legend>Sabor da ${i + 1}ª bola</legend>${scoopFlavors.map(flavor =>
-      `<label><input type="radio" name="scoop-${i}" value="${flavor}" required> ${flavor}</label>`).join('')}</fieldset>`).join('')}
+    ${fields}
     ${removable.length ? `<fieldset><legend>Desmarque o que quiser retirar</legend>
       <div class="sheet-ingredients">${removable.map(name => `<label><input type="checkbox" name="keep" value="${escapeHtml(name)}" checked> ${escapeHtml(name)}</label>`).join('')}</div></fieldset>` : ''}
-    ${extras.length ? `<fieldset><legend>Algo a mais?</legend><div class="sheet-extras">${extras.map(extra => `
-      <label class="extra-card"><input type="checkbox" name="extra" value="${extra.id}">
-        ${foodImage(extra.image)}<span class="extra-caption"><strong>${extra.id === 'nutella' ? 'Recheio de Nutella <span class="nutella-jar" aria-hidden="true"></span>' : escapeHtml(extra.name)}</strong>
-        <span>+ ${money(extra.cents)}</span></span></label>`).join('')}</div></fieldset>` : ''}
-    ${extras.some(isSoftDrink) ? `<fieldset data-extra-drink hidden disabled><legend>Escolha o refrigerante</legend>${Object.entries(softDrinks).map(([key, name]) =>
-      `<label><input type="radio" name="extra-drink" value="${key}" required> ${name}</label>`).join('')}</fieldset>` : ''}
-    ${drinks ? `<fieldset><legend>Escolha o refrigerante</legend>${Object.entries(softDrinks).map(([key, name]) =>
-      `<label><input type="radio" name="drink" value="${key}" required> ${name}</label>`).join('')}</fieldset>` : ''}
+    ${extra ? `<fieldset><legend>Adicional</legend><div class="sheet-choices">
+      <label><input type="checkbox" name="extra" value="${extra.id}">
+      <span>${extra.id === 'nutella' ? 'Recheio de Nutella' : escapeHtml(extra.name)} <strong>+ ${money(extra.cents)}</strong></span></label>
+    </div></fieldset>` : ''}
+    ${extra && extra.id !== 'nutella' ? choiceFields(extra, 'extra-' + extra.id, true) : ''}
     </div><div class="product-sheet-footer"><button class="primary">Adicionar ao pedido</button></div></form>`;
   sheet.showModal();
 }
+function showUpsell() {
+  const lines = cartLines();
+  const sandwich = lines.some(line => ['xis', 'burgers'].includes(line.category));
+  const savory = sandwich || lines.some(line => ['pizza', 'hotdogs'].includes(line.category));
+  const ids = [
+    !lines.some(line => line.category === 'fries') && (sandwich ? 'fritas-adicional' : savory && 'fritas-300g'),
+    !lines.some(line => line.category === 'drinks') && 'refri-lata',
+    savory && !lines.some(isDonut) && 'rosa'
+  ];
+  const offers = ids.map(id => products.find(item => item.id === id && orderable(item))).filter(Boolean);
+  if (!offers.length) return false;
+  const sheet = app.querySelector('#product-options');
+  sheet.innerHTML = `<form id="order-upsell">
+    <div class="sheet-heading product-sheet-heading"><h2 id="product-title">Algo a mais?</h2>
+      <button type="button" class="secondary" data-close-sheet aria-label="Fechar">×</button></div>
+    <div class="product-sheet-content">
+      <div class="sheet-extras">${offers.map(item => `<label class="extra-card">
+        <input type="checkbox" name="extra" value="${item.id}">
+        ${foodImage(item.image)}<span class="extra-caption"><strong>${escapeHtml(item.name)}</strong>
+        <span>+ ${money(item.cents)}</span></span></label>`).join('')}</div>
+      ${offers.map(item => choiceFields(item, 'extra-' + item.id, true)).join('')}
+    </div>
+    <div class="product-sheet-footer upsell-actions">
+      <button class="secondary" value="skip" formnovalidate>Agora não</button>
+      <button class="primary" value="accept">Continuar para pagamento →</button>
+    </div></form>`;
+  sheet.showModal();
+  upsellShown = true;
+  return true;
+}
+function addSelectedExtras(values) {
+  for (const id of values.getAll('extra').filter(id => id !== 'nutella')) {
+    const product = products.find(item => item.id === id && orderable(item));
+    if (product) changeCart(cartKey(id, { selections: selectedChoices(product, values, 'extra-' + id) }), 1);
+  }
+}
+
 function showBasket() {
   const chosen = cartLines();
   const { total, discount, issue } = priceCart(chosen);
@@ -285,9 +328,10 @@ function showBasket() {
       <p id="customer-error" class="field-error" role="alert" hidden>Informe seu nome para continuar.</p>
       ${manual ? contactFields(customerContact) : ''}
       ${manual ? '' : '<div class="name-keyboard" aria-label="Teclado virtual" hidden></div>'}
-      <button class="primary" ${chosen.length && !blocked ? '' : 'disabled'}>Continuar para pagamento →</button>
+      <button class="primary" ${chosen.length && !blocked ? '' : 'disabled'}>Finalizar pedido →</button>
     </form>
-    <button class="secondary" data-step="menu">Voltar ao cardápio</button></section>`;
+    <button class="secondary" data-step="menu">Voltar ao cardápio</button></section>
+    <dialog id="product-options" class="product-sheet" aria-labelledby="product-title"></dialog>`;
 }
 function showOrder() {
   const { payment } = order;
@@ -344,6 +388,7 @@ function resetOrder() {
   sessionStorage.removeItem(retryKey);
   order = undefined;
   cart = new Map();
+  upsellShown = false;
   customer = '';
   customerContact = { cpf: '', phone: '' };
   dining = undefined;
@@ -409,7 +454,8 @@ function queueSize() {
 function itemContent(item) {
   const details = customizationLabel(item);
   const markers = [item.nutella && 'nut', ...(item.without ?? []).map(name => 's/' + (abbreviations[name] ?? name)),
-    ...(item.additions ?? []).map(option => '+ ' + option.name), ...(item.scoops ?? [])]
+    ...(item.additions ?? []).map(option => '+ ' + option.name), ...(item.scoops ?? []),
+    ...(item.choices ?? []).map(option => option.name)]
     .filter(Boolean).map(label => `(${escapeHtml(label)})`).join(' ');
   return `${item.quantity}× ${escapeHtml(item.name)}${item.drink ? ' · ' + escapeHtml(softDrinks[item.drink]) : ''}
     ${markers ? `<span class="item-modification" title="${escapeHtml(details)}">${markers}</span>` : ''}`;
@@ -422,7 +468,7 @@ function queueItem(order, item, index) {
   return `<li><button type="button" class="queue-item" data-check-item="${key}"
     aria-pressed="${checkedItems.has(key)}">${itemContent(item)}</button></li>`;
 }
-const itemImage = item => item.image ?? products.find(product => product.id === item.id)?.image ?? 'rosa';
+const itemImage = item => Object.hasOwn(item, 'image') ? item.image : products.find(product => product.id === item.id)?.image;
 const diningBadge = dining => diningLabels[dining]
   ? `<span><span aria-hidden="true">${dining === 'here' ? '🍽️' : '🛍️'}</span> ${diningLabels[dining]}</span>` : '';
 const orderMeta = order => `${methods[order.payment.method]} · ${money(order.cents)}${order.dining ? ' · ' + diningBadge(order.dining) : ''}`;
@@ -634,15 +680,41 @@ async function changeCategory(button, work) {
   });
 }
 
+function choiceGroupEditor(group = { name: '', multiple: false, options: [] }) {
+  const options = group.options.map(option =>
+    option.name + (option.cents ? ' | ' + (option.cents / 100).toFixed(2).replace('.', ',') : '')).join('\n');
+  return `<fieldset class="choice-group-editor"><legend>Grupo de opções</legend>
+    <label>Nome do grupo<input name="choiceName" required maxlength="60" value="${escapeHtml(group.name)}"></label>
+    <label>Tipo de escolha<select name="choiceType">
+      <option value="single" ${group.multiple ? '' : 'selected'}>Única (obrigatória)</option>
+      <option value="multiple" ${group.multiple ? 'selected' : ''}>Múltipla (opcional)</option>
+    </select></label>
+    <label>Opções, uma por linha<textarea name="choiceOptions" required>${escapeHtml(options)}</textarea></label>
+    <small>Para cobrar um adicional, use o formato Nutella | 4,00.</small>
+    <button type="button" class="secondary" data-remove-choice>Remover grupo</button>
+  </fieldset>`;
+}
+
+function readChoiceGroups(form) {
+  return [...form.querySelectorAll('.choice-group-editor')].map(group => ({
+    name: group.querySelector('[name="choiceName"]').value.trim(),
+    multiple: group.querySelector('[name="choiceType"]').value === 'multiple',
+    options: group.querySelector('[name="choiceOptions"]').value.split(/\r?\n/).map(line => line.trim()).filter(Boolean).map(line => {
+      const [name, amount, ...extra] = line.split('|').map(part => part.trim());
+      if (extra.length || (amount !== undefined && !/^\d{1,4}([.,]\d{1,2})?$/.test(amount))) {
+        throw new Error('Confira o adicional da opção “' + name + '”. Use o formato 4,00.');
+      }
+      return { name, cents: amount === undefined ? 0 : Math.round(Number(amount.replace(',', '.')) * 100) };
+    })
+  }));
+}
+
 function showProductEditor(id) {
   const product = products.find(item => item.id === id);
   const dialog = app.querySelector('#product-editor');
-  const images = new Map(defaultProducts.map(item => [item.image, item.name]));
-  if (product && !images.has(product.image)) images.set(product.image, 'Foto enviada');
-  const selectedImage = product?.image ?? images.keys().next().value;
   const options = (entries, selected) => [...entries].map(([value, label]) =>
     `<option value="${value}" ${value === selected ? 'selected' : ''}>${escapeHtml(label)}</option>`).join('');
-  dialog.innerHTML = `<form id="edit-product" data-product-id="${product?.id ?? ''}">
+  dialog.innerHTML = `<form id="edit-product" data-product-id="${product?.id ?? ''}" data-current-image="${escapeHtml(product?.image ?? '')}">
     <div class="sheet-heading"><h2 id="product-editor-title">${product ? 'Editar produto' : 'Novo produto'}</h2>
       <button class="secondary" type="button" data-close-editor aria-label="Fechar formulário">×</button></div>
     <label>Nome<input name="name" required maxlength="80" value="${escapeHtml(product?.name ?? '')}"></label>
@@ -651,12 +723,17 @@ function showProductEditor(id) {
       value="${product ? (product.cents / 100).toFixed(2) : ''}" ${id === 'nutella' ? 'readonly' : ''}></label>
     <label>Categoria<select name="category">${options(Object.entries(categories),
       product?.category ?? (stockFilter === 'all' ? 'xis' : stockFilter))}</select></label>
-    <div class="editor-photo"><div data-photo-preview>${foodImage(selectedImage)}</div>
-      <div><label>Foto do catálogo<select name="image">${options(images, selectedImage)}</select></label>
-      <label>Enviar nova foto<input name="photo" type="file" accept="image/jpeg,image/png,image/webp"></label>
-      <small>JPEG, PNG ou WebP, até 2 MB.</small></div></div>
-    <label>Ingredientes removíveis, separados por vírgula (xis, hambúrgueres e cachorros-quentes)
+    <div class="editor-photo"><div data-photo-preview>${foodImage(product?.image)}</div>
+      <div><label>Foto do produto (opcional)<input name="photo" type="file" accept="image/jpeg,image/png,image/webp"></label>
+      <small>JPEG, PNG ou WebP, até 2 MB.</small>
+      ${product?.image ? '<label class="remove-product-photo"><input name="removePhoto" type="checkbox"> Remover foto atual</label>' : ''}</div></div>
+    <label>Ingredientes removíveis, separados por vírgula
       <textarea name="ingredients">${escapeHtml(product ? ingredients(product).join(', ') : '')}</textarea></label>
+    <section aria-labelledby="choice-editor-heading">
+      <h3 id="choice-editor-heading">Grupos de opções</h3>
+      <div data-choice-groups>${product ? productChoiceGroups(product).map(choiceGroupEditor).join('') : ''}</div>
+      <button type="button" class="secondary" data-add-choice>+ Adicionar grupo</button>
+    </section>
     <p role="status" class="editor-message"></p>
     <button class="primary">Salvar produto</button>
     <div class="product-editor-actions"><button class="secondary" type="button" data-close-editor>Cancelar</button>
@@ -757,8 +834,9 @@ app.addEventListener('submit', event => {
         await api('/api/admin/products' + (id ? '/' + id : ''), {
           name: formValues.get('name'), description: formValues.get('description'),
           cents: Math.round(Number(formValues.get('price')) * 100),
-          category: formValues.get('category'), image: formValues.get('image'),
-          photo,
+          category: formValues.get('category'),
+          image: formValues.has('removePhoto') ? null : undefined,
+          photo, choiceGroups: readChoiceGroups(form),
           removableIngredients: formValues.get('ingredients').split(',').map(value => value.trim()).filter(Boolean)
         }, id ? 'PUT' : 'POST');
       } catch (error) {
@@ -775,14 +853,17 @@ app.addEventListener('submit', event => {
     const chosen = values.getAll('extra');
     const product = products.find(p => p.id === id);
     document.querySelector('#product-options').close();
+    addSelectedExtras(values);
     addProduct(id, {
-      nutella: chosen.includes('nutella'), drink: values.get('drink'),
+      nutella: chosen.includes('nutella'),
       without: ingredients(product).filter(name => !values.getAll('keep').includes(name)),
-      additions: values.getAll('addition'),
-      scoops: Array.from({ length: scoopCount(product) }, (_, i) => values.get('scoop-' + i))
-    }, chosen.filter(extra => extra !== 'nutella').map(id => ({
-      id, drink: id === 'refri-lata' ? values.get('extra-drink') : null
-    })));
+      selections: selectedChoices(product, values, 'choice')
+    });
+    return;
+  }
+  if (form.id === 'order-upsell') {
+    if (event.submitter?.value === 'accept') addSelectedExtras(new FormData(form));
+    showStep('pay');
     return;
   }
   const selected = event.submitter?.value;
@@ -805,7 +886,7 @@ app.addEventListener('submit', event => {
       return;
     }
     message();
-    showStep('pay');
+    if (manual || upsellShown || !showUpsell()) showStep('pay');
   } else if (form.id === 'checkout' && selected) {
     runAction(event.submitter, () => submitCheckout(saved(checkoutKey) || {
       requestId: newRequestId(), customer, dining, method: selected, ...(manual && customerContact),
@@ -850,6 +931,22 @@ app.addEventListener('click', async event => {
   if (button.dataset.archiveOrder) {
     await runAction(button, () => api('/api/admin/orders/' + button.dataset.archiveOrder + '/archive', { archived: !historyArchived }));
     return loadHistory();
+  }
+  if (button.hasAttribute('data-add-choice')) {
+    const groups = button.form.querySelector('[data-choice-groups]');
+    if (groups.childElementCount >= 12) {
+      button.form.querySelector('.editor-message').textContent = 'Cada produto aceita até 12 grupos.';
+      return;
+    }
+    groups.insertAdjacentHTML('beforeend', choiceGroupEditor());
+    groups.lastElementChild.querySelector('input').focus();
+    return;
+  }
+  if (button.hasAttribute('data-remove-choice')) {
+    const add = button.form.querySelector('[data-add-choice]');
+    button.closest('fieldset').remove();
+    add.focus();
+    return;
   }
   if (button.hasAttribute('data-close-editor')) return button.closest('dialog').close();
   if (button.hasAttribute('data-manage-categories')) return showCategoryEditor();
@@ -1027,13 +1124,15 @@ function typeCustomerKey(key) {
 
 app.addEventListener('change', async event => {
   const input = event.target;
-  if (input.form?.id === 'edit-product' && ['photo', 'image'].includes(input.name)) {
+  if (input.form?.id === 'edit-product' && ['photo', 'removePhoto'].includes(input.name)) {
     const form = input.form;
     const fileInput = form.elements.photo;
     const preview = form.querySelector('[data-photo-preview]');
     fileInput.setCustomValidity('');
-    if (input.name === 'image') fileInput.value = '';
-    preview.innerHTML = foodImage(form.elements.image.value);
+    const remove = form.elements.removePhoto;
+    if (input === remove && remove.checked) fileInput.value = '';
+    if (input === fileInput && fileInput.files.length && remove) remove.checked = false;
+    preview.innerHTML = foodImage(remove?.checked ? null : form.dataset.currentImage);
     const file = fileInput.files[0];
     if (!file) return;
     if (file.size > 2 * 1024 * 1024 || !['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
@@ -1053,9 +1152,10 @@ app.addEventListener('change', async event => {
     }
     return;
   }
-  if (input.name === 'extra' && input.value === 'refri-lata') {
-    const options = input.form.querySelector('[data-extra-drink]');
-    options.disabled = options.hidden = !input.checked;
+  if (input.name === 'extra') {
+    for (const fields of input.form.querySelectorAll('[data-extra-choices]')) {
+      if (fields.dataset.extraChoices === input.value) fields.disabled = fields.hidden = !input.checked;
+    }
     return;
   }
   if (input.id === 'stock-category') {

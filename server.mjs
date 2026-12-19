@@ -4,8 +4,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import { methods, mercadoPago, ProviderError } from './payments.mjs';
-import { products as defaultProducts, categories, priceCart, isDonut, isSoftDrink, ingredients, softDrinks,
-  productAdditions, scoopCount, scoopFlavors } from './public/catalog.mjs';
+import { products as defaultProducts, categories, priceCart, isDonut, ingredients, resolveChoices, legacySelections } from './public/catalog.mjs';
 
 const mode = process.env.PAYMENT_MODE || 'mock';
 const bindHost = process.env.HOST || '127.0.0.1';
@@ -245,21 +244,18 @@ function checkout({ requestId, customer, items, method, dining = null, cpf = '',
     const product = products.get(line?.id);
     requireInput(product && Number.isInteger(line.quantity) &&
       line.quantity >= 1 && line.quantity <= 20, 'Produto ou quantidade inválida.');
-    const { nutella = false, drink = null, without = [], additions = [], scoops = [] } = line;
+    const { nutella = false, without = [] } = line;
     const options = ingredients(product);
-    const offered = productAdditions(product);
+    const selections = line.selections ?? (product.choiceGroups?.length ? null : legacySelections(product, line));
+    const choices = resolveChoices(product, selections);
     requireInput(typeof nutella === 'boolean' && (!nutella || isDonut(product)) &&
-      (isSoftDrink(product) ? Object.hasOwn(softDrinks, drink) : drink === null) &&
-      Array.isArray(without) && without.every(value => options.includes(value)) &&
-      Array.isArray(additions) && additions.every(value => offered.some(option => option.name === value)) &&
-      Array.isArray(scoops) && scoops.length === scoopCount(product) && scoops.every(value => scoopFlavors.includes(value)),
+      Array.isArray(without) && without.every(value => options.includes(value)) && choices,
       'Confira as opções dos produtos.');
     const removed = options.filter(value => without.includes(value));
-    const selected = offered.filter(option => additions.includes(option.name));
-    const key = JSON.stringify([product.id, nutella, drink, removed, selected, scoops]);
+    const key = JSON.stringify([product.id, nutella, removed, choices]);
     requireInput(!used.has(key), 'Produto repetido no carrinho.');
     used.add(key);
-    return { ...product, quantity: line.quantity, nutella, drink, without: removed, additions: selected, scoops };
+    return { ...product, quantity: line.quantity, nutella, without: removed, choices };
   });
   const { total, issue } = priceCart(lines);
   requireInput(!issue, issue);
@@ -539,18 +535,27 @@ createServer(async (req, res) => {
       const body = await jsonBody(req, Math.ceil(maxPhotoBytes / 3) * 4 + 8192);
       const previous = stock ? currentProducts().get(stock[1]) : null;
       requireInput(!stock || previous, 'Produto não encontrado.', 404);
-      const { name, description, cents, category, image, removableIngredients, photo } = body;
+      const { name, description, cents, category, image = previous?.image ?? null, removableIngredients, photo, choiceGroups = previous?.choiceGroups } = body;
       requireInput(typeof name === 'string' && name.trim().length > 0 && name.trim().length <= 80 &&
         typeof description === 'string' && description.length <= 400 &&
         Number.isSafeInteger(cents) && cents >= 1 && cents <= 999999 && currentCategories().has(category) &&
-        (productImages.has(image) || (image === previous?.image && photoIdPattern.test(image))) &&
+        (image === null || productImages.has(image) || (image === previous?.image && photoIdPattern.test(image))) &&
         Array.isArray(removableIngredients) && removableIngredients.length <= 16 &&
         removableIngredients.every(ingredient => typeof ingredient === 'string' && ingredient.trim().length > 0 && ingredient.length <= 60),
       'Confira os dados do produto.');
       requireInput(previous?.id !== 'nutella' || cents === 400, 'O adicional de Nutella custa R$ 4,00.');
+      requireInput(choiceGroups === undefined || (Array.isArray(choiceGroups) && choiceGroups.length <= 12 &&
+        choiceGroups.every(group => group && typeof group.name === 'string' && group.name.trim() === group.name &&
+          group.name.length > 0 && group.name.length <= 60 && typeof group.multiple === 'boolean' &&
+          Array.isArray(group.options) && group.options.length > 0 && group.options.length <= 30 &&
+          group.options.every(option => option && typeof option.name === 'string' && option.name.trim() === option.name &&
+            option.name.length > 0 && option.name.length <= 80 && Number.isSafeInteger(option.cents) &&
+            option.cents >= 0 && option.cents <= 999999) &&
+          new Set(group.options.map(option => option.name)).size === group.options.length)),
+        'Confira os grupos de opções. Use nomes diferentes dentro de cada grupo e valores válidos.');
       const upload = photo == null ? null : decodeProductPhoto(photo);
       const product = { id: previous?.id ?? randomUUID(), name: name.trim(), description: description.trim(), cents, category, image: upload?.id ?? image,
-        removableIngredients: [...new Set(removableIngredients.map(ingredient => ingredient.trim()))] };
+        choiceGroups, removableIngredients: [...new Set(removableIngredients.map(ingredient => ingredient.trim()))] };
       db.exec('BEGIN IMMEDIATE');
       try {
         if (upload) db.prepare('INSERT INTO product_photos (id, mime, bytes) VALUES (?, ?, ?)').run(upload.id, upload.mime, upload.bytes);
