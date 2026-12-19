@@ -4,7 +4,8 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import { methods, mercadoPago, ProviderError } from './payments.mjs';
-import { products as defaultProducts, categories, priceCart, isDonut, isSoftDrink, ingredients, softDrinks } from './public/catalog.mjs';
+import { products as defaultProducts, categories, priceCart, isDonut, isSoftDrink, ingredients, softDrinks,
+  productAdditions, scoopCount, scoopFlavors } from './public/catalog.mjs';
 
 const mode = process.env.PAYMENT_MODE || 'mock';
 const bindHost = process.env.HOST || '127.0.0.1';
@@ -131,6 +132,7 @@ db.exec(`
     WHERE status IN ('pending', 'canceling', 'review');
   CREATE TABLE IF NOT EXISTS unavailable_products (id TEXT PRIMARY KEY);
   CREATE TABLE IF NOT EXISTS product_changes (id TEXT PRIMARY KEY, product TEXT);
+  CREATE TABLE IF NOT EXISTS archived_categories (id TEXT PRIMARY KEY);
   CREATE TABLE IF NOT EXISTS category_changes (id TEXT PRIMARY KEY, name TEXT);
   CREATE TABLE IF NOT EXISTS product_photos (id TEXT PRIMARY KEY, mime TEXT NOT NULL, bytes BLOB NOT NULL);
   CREATE TABLE IF NOT EXISTS prepared_items (
@@ -190,10 +192,14 @@ function currentCategories() {
   }
   return result;
 }
+function archivedCategories() {
+  return new Set(db.prepare('SELECT id FROM archived_categories').all().map(row => row.id));
+}
 function checkAvailability(lines) {
   const catalog = currentProducts();
-  const missing = lines.filter(line => !catalog.has(line.id) || unavailable(line.id) ||
-    (line.nutella && (!catalog.has('nutella') || unavailable('nutella'))));
+  const archived = archivedCategories();
+  const missing = lines.filter(line => !catalog.has(line.id) || archived.has(catalog.get(line.id)?.category) || unavailable(line.id) ||
+    (line.nutella && (!catalog.has('nutella') || archived.has(catalog.get('nutella')?.category) || unavailable('nutella'))));
   requireInput(!missing.length, 'Indisponível no momento: ' + missing.map(line => line.name).join(', '), 409);
 }
 const publicOrder = row => {
@@ -239,17 +245,21 @@ function checkout({ requestId, customer, items, method, dining = null, cpf = '',
     const product = products.get(line?.id);
     requireInput(product && Number.isInteger(line.quantity) &&
       line.quantity >= 1 && line.quantity <= 20, 'Produto ou quantidade inválida.');
-    const { nutella = false, drink = null, without = [] } = line;
+    const { nutella = false, drink = null, without = [], additions = [], scoops = [] } = line;
     const options = ingredients(product);
+    const offered = productAdditions(product);
     requireInput(typeof nutella === 'boolean' && (!nutella || isDonut(product)) &&
       (isSoftDrink(product) ? Object.hasOwn(softDrinks, drink) : drink === null) &&
-      Array.isArray(without) && without.every(value => options.includes(value)),
+      Array.isArray(without) && without.every(value => options.includes(value)) &&
+      Array.isArray(additions) && additions.every(value => offered.some(option => option.name === value)) &&
+      Array.isArray(scoops) && scoops.length === scoopCount(product) && scoops.every(value => scoopFlavors.includes(value)),
       'Confira as opções dos produtos.');
     const removed = options.filter(value => without.includes(value));
-    const key = JSON.stringify([product.id, nutella, drink, removed]);
+    const selected = offered.filter(option => additions.includes(option.name));
+    const key = JSON.stringify([product.id, nutella, drink, removed, selected, scoops]);
     requireInput(!used.has(key), 'Produto repetido no carrinho.');
     used.add(key);
-    return { ...product, quantity: line.quantity, nutella, drink, without: removed };
+    return { ...product, quantity: line.quantity, nutella, drink, without: removed, additions: selected, scoops };
   });
   const { total, issue } = priceCart(lines);
   requireInput(!issue, issue);
@@ -430,7 +440,9 @@ const files = {
   '/fof-logo.png': ['fof-logo.png', 'image/png'],
   '/donut-menu.jpg': ['donut-menu.jpg', 'image/jpeg'],
   '/sandwiches.jpg': ['sandwiches.jpg', 'image/jpeg'],
+  '/xis-tudo.png': ['xis-tudo.png', 'image/png'],
   '/sides.jpg': ['sides.jpg', 'image/jpeg'],
+  '/new-menu.jpg': ['new-menu.jpg', 'image/jpeg'],
   '/nutella.jpg': ['nutella.jpg', 'image/jpeg'],
   '/welcome.png': ['welcome.png', 'image/png'],
   '/styles.css': ['styles.css', 'text/css']
@@ -480,9 +492,10 @@ createServer(async (req, res) => {
         GROUP BY product_id ORDER BY quantity DESC, product_id
       `).all().map(row => row.product_id);
       const catalog = [...currentProducts().values()].map(product => ({ ...product, available: !excluded.has(product.id) }));
-      const eligible = new Set(catalog.filter(product => product.available && product.category !== 'test').map(product => product.id));
+      const archived = archivedCategories();
+      const eligible = new Set(catalog.filter(product => !archived.has(product.category) && product.available && product.category !== 'test').map(product => product.id));
       const bestSellers = popular.filter(id => eligible.has(id)).slice(0, 6);
-      return send(res, 200, { products: catalog, categories: Object.fromEntries(currentCategories()), bestSellers, mode });
+      return send(res, 200, { products: catalog, categories: Object.fromEntries(currentCategories()), bestSellers, archivedCategories: [...archived], mode });
     }
     if (req.method === 'POST' && path === '/api/admin/categories') {
       const { name } = await jsonBody(req);
@@ -495,6 +508,16 @@ createServer(async (req, res) => {
       db.prepare('INSERT INTO category_changes (id, name) VALUES (?, ?)').run(id, label);
       return send(res, 200, { id, name: label });
     }
+    const archiveCategory = path.match(/^\/api\/admin\/categories\/([a-z0-9-]+)\/archive$/);
+    if (req.method === 'POST' && archiveCategory) {
+      const id = archiveCategory[1];
+      const { archived } = await jsonBody(req);
+      requireInput(typeof archived === 'boolean', 'Informe se a categoria deve ser arquivada.');
+      requireInput(currentCategories().has(id), 'Categoria não encontrada.', 404);
+      if (archived) db.prepare('INSERT OR IGNORE INTO archived_categories (id) VALUES (?)').run(id);
+      else db.prepare('DELETE FROM archived_categories WHERE id = ?').run(id);
+      return send(res, 200, { id, archived });
+    }
     const categoryRoute = path.match(/^\/api\/admin\/categories\/([a-z0-9-]+)$/);
     if (req.method === 'DELETE' && categoryRoute) {
       const id = categoryRoute[1];
@@ -502,6 +525,7 @@ createServer(async (req, res) => {
       requireInput(![...currentProducts().values()].some(product => product.category === id),
         'Mova ou exclua os produtos desta categoria antes de removê-la.', 409);
       db.prepare('INSERT OR REPLACE INTO category_changes (id, name) VALUES (?, NULL)').run(id);
+      db.prepare('DELETE FROM archived_categories WHERE id = ?').run(id);
       return send(res, 200, { id });
     }
     if (req.method === 'GET' && path.startsWith('/photos/')) {

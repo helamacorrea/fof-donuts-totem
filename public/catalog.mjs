@@ -1,16 +1,27 @@
 export const categories = {
   xis: 'Xis', burgers: 'Hambúrgueres', donuts: 'Donuts', fries: 'Batatas',
-  drinks: 'Bebidas'
+  drinks: 'Bebidas', hotdogs: 'Cachorros-quentes', pizza: 'Pizzas', acai: 'Açaí',
+  brownies: 'Brownies', icecream: 'Sorvetes'
 };
 
 const donut = (id, name, topping, filling) =>
   [id, name, 1699, 'donuts', `Cobertura: ${topping}. Recheio: ${filling}.`];
+const pizzaFlavors = [
+  ['calabresa', 'Calabresa', 'Molho de tomate, mussarela, calabresa e orégano.'],
+  ['mussarela', 'Mussarela', 'Molho de tomate, mussarela e orégano.'],
+  ['file', 'Filé com Palha', 'Molho de tomate, mussarela, carne bovina, batata palha e orégano.'],
+  ['frango', 'Frango com Catupiry', 'Molho de tomate, peito de frango, catupiry e orégano.'],
+  ['vegetariana', 'Vegetariana', 'Molho de tomate, mussarela, milho, azeitona e orégano.'],
+  ['milho', 'Milho', 'Molho de tomate, mussarela, milho e orégano.']
+];
+const hotdogToppings = ['maionese caseira', 'catchup', 'molho vermelho', 'milho', 'ervilha', 'batata palha'];
 
 export const products = [
   ['x-salada', 'X-Salada', 2499, 'xis', 'Pão prensado, hambúrguer, queijo, presunto, alface, tomate e maionese.'],
   ['x-da-casa', 'X-da Casa', 2899, 'xis', 'Pão prensado, hambúrguer, queijo, ovo, presunto, alface, tomate e maionese.'],
   ['x-frango', 'X-Frango', 2699, 'xis', 'Pão prensado, peito de frango, queijo, presunto, ovo, alface, tomate e maionese.'],
   ['x-bacon', 'X-Bacon', 2999, 'xis', 'Pão prensado, hambúrguer, bacon, presunto, queijo, alface, tomate e maionese.'],
+  ['xis-tudo', 'Xis-Tudo', 3499, 'xis', 'Pão prensado, hambúrguer, queijo, presunto, ovo, bacon, calabresa, batata palha, alface, tomate e maionese.'],
   ['burger', 'Burger', 1999, 'burgers', 'Pão com gergelim, hambúrguer, queijo, alface, tomate e molho especial.'],
   ['chicken-burger', 'Chicken Burger', 2499, 'burgers', 'Pão com gergelim, peito de frango, queijo, alface, tomate e molho especial.'],
   ['fof-burger', 'Fof Burger', 2799, 'burgers', 'Pão brioche, hambúrguer, queijo, alface, tomate, cebola caramelizada e molho especial.'],
@@ -40,14 +51,41 @@ export const products = [
   ['agua-com-gas', 'Água com gás', 400, 'drinks', '', 'water'],
   ['suco-300', 'Suco natural 300 ml', 800, 'drinks', '', 'juice'],
   ['suco-500', 'Suco natural 500 ml', 1000, 'drinks', '', 'juice'],
+  ...[['simples', 'Simples', 1599], ['duplo', 'Duplo', 1899], ['triplo', 'Triplo', 1999]].map(([id, name, cents], i) =>
+    ['hotdog-' + id, 'Cachorro Quente ' + name, cents, 'hotdogs',
+      `${i + 1} ${i ? 'salsichas' : 'salsicha'}, ${hotdogToppings.join(', ')}.`]),
+  ...pizzaFlavors.flatMap(([id, name, description]) => [
+    ['pizza-' + id + '-meia', name + ' · Meia', 3000, 'pizza', 'Meia porção da pizza de 30 cm. ' + description, 'pizza-' + id],
+    ['pizza-' + id + '-inteira', name + ' · Inteira', 5000, 'pizza', 'Pizza de 30 cm. ' + description, 'pizza-' + id]
+  ]),
+  ['acai-400', 'Açaí no copo 400 ml', 1499, 'acai', 'Monte seu açaí com os adicionais que preferir.', 'acai'],
+  ['brownie-preto', 'Brownie Chocolate Preto', 1000, 'brownies', 'Recheio cremoso de chocolate preto.', 'brownie'],
+  ['brownie-branco', 'Brownie Chocolate Branco', 1000, 'brownies', 'Recheio cremoso de chocolate branco.', 'brownie'],
+  ['brownie-doce-de-leite', 'Brownie Doce de Leite Mu-mu', 1000, 'brownies', 'Recheado com doce de leite Mu-mu.', 'brownie'],
+  ['brownie-morango', 'Brownie Morango e Leite Condensado', 1000, 'brownies', 'Recheado com morango e leite condensado.', 'brownie'],
+  ['brownie-nutella', 'Brownie Nutella Original', 1200, 'brownies', 'Recheado com Nutella Original.', 'brownie'],
+  ['brownie-tradicional', 'Brownie Tradicional', 800, 'brownies', 'Sem recheio.', 'brownie'],
+  ['cascao-sorvete', 'Cascão recheado com 2 bolas', 1000, 'icecream', 'Escolha o sabor de cada bola de sorvete.', 'sorvete'],
 ].map(([id, name, cents, category, description, image = id]) => ({ id, name, cents, category, description, image }));
 
 export const donutPrices = [0, 1699, 2999, 4499, 5999];
 export const softDrinks = { coca: 'Coca-Cola', guarana: 'Guaraná' };
 export const isDonut = product => product.category === 'donuts' && product.id !== 'nutella';
 export const isSoftDrink = product => product.id.startsWith('refri-');
-export const ingredients = product => ['xis', 'burgers'].includes(product.category)
-  ? product.removableIngredients ?? product.description.replace(/\.$/, '').split(/, | e (?=[^,]+$)/).slice(1) : [];
+export const ingredients = product => ['xis', 'burgers', 'hotdogs'].includes(product.category)
+  ? product.removableIngredients ?? (product.id.startsWith('hotdog-') ? hotdogToppings :
+    product.description.replace(/\.$/, '').split(/, | e (?=[^,]+$)/).slice(1)) : [];
+export const scoopFlavors = ['Chocolate', 'Creme'];
+export const scoopCount = product => product.id === 'cascao-sorvete' ? 2 : 0;
+const acaiExtras = ['Leite condensado', 'Leite em pó', 'Banana', 'Morango', 'Amendoim', 'Granola',
+  'Ovomaltine', 'Kiwi', 'M&Ms', 'Paçoca', 'Ganache de chocolate ao leite', 'Ganache de chocolate branco', 'Nutella']
+  .map(name => ({ name, cents: name === 'Nutella' ? 400 : 300 }));
+const brownieExtras = [{ name: 'Bola de sorvete', cents: 500 }];
+export const productAdditions = product => product.id === 'acai-400' ? acaiExtras
+  : product.id.startsWith('brownie-') ? brownieExtras : [];
+export function lineUnitCents(line) {
+  return line.cents + (line.nutella ? 400 : 0) + (line.additions ?? []).reduce((sum, option) => sum + option.cents, 0);
+}
 export const abbreviations = {
   'hambúrguer': 'hamb', queijo: 'quei', presunto: 'pres', alface: 'alf', tomate: 'tom',
   maionese: 'maio', ovo: 'ovo', 'peito de frango': 'frg', bacon: 'bac',
@@ -55,6 +93,7 @@ export const abbreviations = {
 };
 export function customizationLabel(line) {
   return [softDrinks[line.drink], line.nutella && '+ Nutella',
+    ...(line.additions ?? []).map(option => '+ ' + option.name), ...(line.scoops ?? []),
     ...(line.without ?? []).map(ingredient => 'Sem ' + ingredient)].filter(Boolean).join(' · ');
 }
 
@@ -62,7 +101,7 @@ export function priceCart(lines) {
   const count = predicate => lines.reduce((sum, line) => sum + (predicate(line) ? line.quantity : 0), 0);
   const donuts = count(isDonut);
   const sandwiches = count(line => ['xis', 'burgers'].includes(line.category));
-  const subtotal = lines.reduce((sum, line) => sum + (line.cents + (line.nutella ? 400 : 0)) * line.quantity, 0);
+  const subtotal = lines.reduce((sum, line) => sum + lineUnitCents(line) * line.quantity, 0);
   const comboDonuts = count(line => isDonut(line) && line.cents === donutPrices[1]);
   const donutTotal = Math.floor(comboDonuts / 4) * donutPrices[4] + donutPrices[comboDonuts % 4];
   const discount = comboDonuts * donutPrices[1] - donutTotal;

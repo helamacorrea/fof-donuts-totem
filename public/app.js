@@ -1,5 +1,5 @@
 import { categories as defaultCategories, products as defaultProducts, donutPrices, priceCart, isDonut, isSoftDrink, softDrinks,
-  ingredients, abbreviations, customizationLabel } from './catalog.mjs';
+  ingredients, abbreviations, customizationLabel, productAdditions, scoopCount, scoopFlavors, lineUnitCents } from './catalog.mjs';
 
 const app = document.querySelector('#app');
 const modeLabel = document.querySelector('#mode');
@@ -43,6 +43,8 @@ const checkoutKey = manual ? 'fof-manual-checkout' + manualSession : 'fof-checko
 const retryKey = manual ? 'fof-manual-retry' + manualSession : 'fof-retry-request';
 let products = [];
 let categories = defaultCategories;
+let archivedCategories = new Set();
+const orderable = product => !!product?.available && !archivedCategories.has(product.category);
 const knownProducts = new Map();
 let bestSellers = [];
 let category = 'recommended';
@@ -118,12 +120,24 @@ function showStep(next) {
   app.querySelector('h1')?.setAttribute('tabindex', '-1');
   app.querySelector('h1')?.focus({ preventScroll: true });
 }
+function fitSidebar(sidebar) {
+  if (!sidebar) return;
+  const count = sidebar.childElementCount;
+  const idealRow = parseFloat(getComputedStyle(sidebar).getPropertyValue('--category-row'));
+  const top = Math.max(12, sidebar.getBoundingClientRect().top + window.scrollY);
+  const footer = app.querySelector('#basket').getBoundingClientRect().height;
+  const available = Math.max(0, window.innerHeight - top - footer - 8);
+  const scale = Math.min(1, available / (count * idealRow + (count - 1) * 4));
+  sidebar.style.setProperty('--category-scale', scale);
+  sidebar.classList.toggle('compact-categories', idealRow * scale < 55);
+}
 function menu() {
-  if (category !== 'recommended' && !Object.hasOwn(categories, category)) category = 'recommended';
+  if (category !== 'recommended' && (!Object.hasOwn(categories, category) || archivedCategories.has(category))) category = 'recommended';
   const recommended = category === 'recommended';
-  const navigation = { recommended: 'Recomendados', ...categories };
+  const navigation = { recommended: 'Recomendados', ...Object.fromEntries(
+    Object.entries(categories).filter(([id]) => !archivedCategories.has(id))) };
   const choices = recommended
-    ? [...new Set([...bestSellers, ...suggestedProducts])].map(id => products.find(p => p.id === id && p.available)).filter(Boolean).slice(0, 6)
+    ? [...new Set([...bestSellers, ...suggestedProducts])].map(id => products.find(p => p.id === id && orderable(p))).filter(Boolean).slice(0, 6)
     : products.filter(p => p.category === category && p.id !== 'nutella');
   const lines = cartLines();
   const donutInCart = lines.some(line => isDonut(line) && line.cents === donutPrices[1]);
@@ -163,6 +177,7 @@ function menu() {
       <footer class="checkout-bar" id="basket"></footer>
     </div><dialog id="product-options" class="product-sheet" aria-labelledby="product-title"></dialog>`;
   showBasket();
+  fitSidebar(app.querySelector('.kiosk-sidebar'));
 }
 function foodImage(image = 'rosa') {
   if (/^upload-[0-9a-f-]{36}$/.test(image)) {
@@ -174,7 +189,9 @@ function cartLines() {
   return [...cart].map(([key, quantity]) => {
     const options = JSON.parse(key);
     const current = products.find(product => product.id === options.id);
-    return { ...knownProducts.get(options.id), ...current, ...options, available: current?.available ?? false, quantity, key };
+    const product = { ...knownProducts.get(options.id), ...current };
+    const additions = productAdditions(product).filter(option => options.additions?.includes(option.name));
+    return { ...product, ...options, additions, available: orderable(current), quantity, key };
   });
 }
 function changeCart(key, delta) {
@@ -183,8 +200,8 @@ function changeCart(key, delta) {
   else cart.delete(key);
 }
 function cartKey(id, options = {}) {
-  const { nutella = false, drink = null, without = [] } = options;
-  return JSON.stringify({ id, nutella, drink, without });
+  const { nutella = false, drink = null, without = [], additions = [], scoops = [] } = options;
+  return JSON.stringify({ id, nutella, drink, without, additions, scoops });
 }
 function addProduct(id, options = {}, extras = []) {
   changeCart(cartKey(id, options), 1);
@@ -195,20 +212,27 @@ function addProduct(id, options = {}, extras = []) {
   }
 }
 function chooseProduct(id) {
-  const product = products.find(p => p.id === id && p.available);
+  const product = products.find(p => p.id === id && orderable(p));
   if (!product) return;
   const removable = ingredients(product);
+  const additions = productAdditions(product);
+  const scoops = scoopCount(product);
   const drinks = isSoftDrink(product);
   const upsellIds = isDonut(product) ? ['fritas-300g', 'nutella', 'refri-lata']
-    : removable.length ? ['fritas-adicional', 'refri-lata', 'rosa'] : [];
-  const extras = upsellIds.map(extra => products.find(p => p.id === extra && p.available)).filter(Boolean);
-  if (!removable.length && !drinks && !extras.length) return addProduct(id);
+    : ['xis', 'burgers'].includes(product.category) ? ['fritas-adicional', 'refri-lata', 'rosa'] : [];
+  const extras = upsellIds.map(extra => products.find(p => p.id === extra && orderable(p))).filter(Boolean);
+  if (!removable.length && !drinks && !extras.length && !additions.length && !scoops) return addProduct(id);
   const sheet = document.querySelector('#product-options');
   sheet.innerHTML = `<form id="customize" data-product-id="${id}">
     <div class="sheet-heading product-sheet-heading"><div>${foodImage(product.image)}<h2 id="product-title">${escapeHtml(product.name)}</h2></div>
       <button type="button" class="secondary" data-close-sheet aria-label="Fechar">×</button></div>
     <div class="product-sheet-content">
     ${product.description ? `<p class="product-sheet-description">${escapeHtml(product.description)}</p>` : ''}
+    ${additions.length ? `<fieldset><legend>Adicionais</legend><div class="sheet-ingredients">${additions.map(option =>
+      `<label><input type="checkbox" name="addition" value="${escapeHtml(option.name)}">
+        <span>${escapeHtml(option.name)} <strong>+ ${money(option.cents)}</strong></span></label>`).join('')}</div></fieldset>` : ''}
+    ${Array.from({ length: scoops }, (_, i) => `<fieldset><legend>Sabor da ${i + 1}ª bola</legend>${scoopFlavors.map(flavor =>
+      `<label><input type="radio" name="scoop-${i}" value="${flavor}" required> ${flavor}</label>`).join('')}</fieldset>`).join('')}
     ${removable.length ? `<fieldset><legend>Desmarque o que quiser retirar</legend>
       <div class="sheet-ingredients">${removable.map(name => `<label><input type="checkbox" name="keep" value="${escapeHtml(name)}" checked> ${escapeHtml(name)}</label>`).join('')}</div></fieldset>` : ''}
     ${extras.length ? `<fieldset><legend>Algo a mais?</legend><div class="sheet-extras">${extras.map(extra => `
@@ -225,7 +249,7 @@ function chooseProduct(id) {
 function showBasket() {
   const chosen = cartLines();
   const { total, discount, issue } = priceCart(chosen);
-  const blocked = chosen.some(p => !p.available || (p.nutella && !products.find(item => item.id === 'nutella')?.available))
+  const blocked = chosen.some(p => !p.available || (p.nutella && !orderable(products.find(item => item.id === 'nutella'))))
     ? 'Remova os itens indisponíveis para continuar.' : issue;
   if (step === 'menu') {
     const count = [...cart.values()].reduce((sum, quantity) => sum + quantity, 0);
@@ -247,7 +271,7 @@ function showBasket() {
     <p>${diningLabels[dining]}</p>
     <div class="cart-lines">${chosen.length ? chosen.map(p => `
       <div class="cart-row"><div><strong>${escapeHtml(p.name)}</strong><small>${escapeHtml(customizationLabel(p))}</small>
-        <small>${p.available ? money((p.cents + (p.nutella ? 400 : 0)) * p.quantity) : 'Indisponível'}</small></div>
+        <small>${p.available ? money(lineUnitCents(p) * p.quantity) : 'Indisponível'}</small></div>
       <div class="stepper"><button type="button" data-line-minus="${escapeHtml(p.key)}" aria-label="Remover ${escapeHtml(p.name)}">−</button>
       <span>${p.quantity}</span><button type="button" data-line-plus="${escapeHtml(p.key)}" aria-label="Adicionar ${escapeHtml(p.name)}" ${p.available ? '' : 'disabled'}>+</button></div></div>
     `).join('') : '<p class="muted">Seu carrinho está vazio.</p>'}</div>
@@ -384,7 +408,8 @@ function queueSize() {
 }
 function itemContent(item) {
   const details = customizationLabel(item);
-  const markers = [item.nutella && 'nut', ...(item.without ?? []).map(name => 's/' + (abbreviations[name] ?? name))]
+  const markers = [item.nutella && 'nut', ...(item.without ?? []).map(name => 's/' + (abbreviations[name] ?? name)),
+    ...(item.additions ?? []).map(option => '+ ' + option.name), ...(item.scoops ?? [])]
     .filter(Boolean).map(label => `(${escapeHtml(label)})`).join(' ');
   return `${item.quantity}× ${escapeHtml(item.name)}${item.drink ? ' · ' + escapeHtml(softDrinks[item.drink]) : ''}
     ${markers ? `<span class="item-modification" title="${escapeHtml(details)}">${markers}</span>` : ''}`;
@@ -585,8 +610,11 @@ function showCategoryEditor() {
     <p class="editor-message" role="status"></p>
     <ul class="category-editor-list">${Object.entries(categories).map(([id, label]) => {
       const count = products.filter(product => product.category === id).length;
-      return `<li><span><strong>${escapeHtml(label)}</strong> · ${count} ${count === 1 ? 'produto' : 'produtos'}</span>
-        <button class="secondary" type="button" data-delete-category="${id}" aria-label="Excluir categoria ${escapeHtml(label)}">Excluir</button></li>`;
+      const archived = archivedCategories.has(id);
+      return `<li><span><strong>${escapeHtml(label)}</strong> · ${count} ${count === 1 ? 'produto' : 'produtos'}${archived ? ' · Arquivada' : ''}</span>
+        <div class="category-editor-actions">
+        <button class="secondary" type="button" data-archive-category="${id}" aria-label="${archived ? 'Reativar' : 'Arquivar'} categoria ${escapeHtml(label)}">${archived ? 'Reativar' : 'Arquivar'}</button>
+        <button class="secondary" type="button" data-delete-category="${id}" aria-label="Excluir categoria ${escapeHtml(label)}">Excluir</button></div></li>`;
     }).join('')}</ul>`;
   if (!dialog.open) {
     dialog.addEventListener('close', refreshAdmin, { once: true });
@@ -627,7 +655,7 @@ function showProductEditor(id) {
       <div><label>Foto do catálogo<select name="image">${options(images, selectedImage)}</select></label>
       <label>Enviar nova foto<input name="photo" type="file" accept="image/jpeg,image/png,image/webp"></label>
       <small>JPEG, PNG ou WebP, até 2 MB.</small></div></div>
-    <label>Ingredientes removíveis, separados por vírgula (xis e hambúrgueres)
+    <label>Ingredientes removíveis, separados por vírgula (xis, hambúrgueres e cachorros-quentes)
       <textarea name="ingredients">${escapeHtml(product ? ingredients(product).join(', ') : '')}</textarea></label>
     <p role="status" class="editor-message"></p>
     <button class="primary">Salvar produto</button>
@@ -648,7 +676,10 @@ async function readCatalog() {
   const data = await api('/api/catalog');
   const nextBestSellers = data.bestSellers ?? [];
   const nextCategories = data.categories ?? defaultCategories;
-  const changed = JSON.stringify([products, bestSellers, categories]) !== JSON.stringify([data.products, nextBestSellers, nextCategories]);
+  const nextArchived = data.archivedCategories ?? [];
+  const changed = JSON.stringify([products, bestSellers, categories, [...archivedCategories]]) !==
+    JSON.stringify([data.products, nextBestSellers, nextCategories, nextArchived]);
+  archivedCategories = new Set(nextArchived);
   products = data.products;
   for (const product of products) knownProducts.set(product.id, product);
   bestSellers = nextBestSellers;
@@ -665,7 +696,7 @@ async function refreshAdmin() {
     setMode(data.mode);
     document.querySelector('#admin-logout').hidden = !data.authEnabled;
     const addressChanged = adminLanUrl !== (data.adminLanUrl ?? null);
-    const current = JSON.stringify([localDay(new Date()), data.orders, data.paymentQueue, data.preparedItems, products, categories, data.adminLanUrl]);
+    const current = JSON.stringify([localDay(new Date()), data.orders, data.paymentQueue, data.preparedItems, products, categories, [...archivedCategories], data.adminLanUrl]);
     if (snapshot !== current && !inFlight && !document.querySelector('dialog[open]')) {
       snapshot = current;
       adminOrders = data.orders;
@@ -746,7 +777,9 @@ app.addEventListener('submit', event => {
     document.querySelector('#product-options').close();
     addProduct(id, {
       nutella: chosen.includes('nutella'), drink: values.get('drink'),
-      without: ingredients(product).filter(name => !values.getAll('keep').includes(name))
+      without: ingredients(product).filter(name => !values.getAll('keep').includes(name)),
+      additions: values.getAll('addition'),
+      scoops: Array.from({ length: scoopCount(product) }, (_, i) => values.get('scoop-' + i))
     }, chosen.filter(extra => extra !== 'nutella').map(id => ({
       id, drink: id === 'refri-lata' ? values.get('extra-drink') : null
     })));
@@ -820,6 +853,10 @@ app.addEventListener('click', async event => {
   }
   if (button.hasAttribute('data-close-editor')) return button.closest('dialog').close();
   if (button.hasAttribute('data-manage-categories')) return showCategoryEditor();
+  if (button.dataset.archiveCategory) {
+    const id = button.dataset.archiveCategory;
+    return changeCategory(button, () => api('/api/admin/categories/' + id + '/archive', { archived: !archivedCategories.has(id) }));
+  }
   if (button.dataset.deleteCategory) {
     const id = button.dataset.deleteCategory;
     if (products.some(product => product.category === id)) {
@@ -876,7 +913,7 @@ app.addEventListener('click', async event => {
     category = button.dataset.category;
     menu();
     window.scrollTo(0, 0);
-    app.querySelector(`[data-category="${category}"]`)?.focus({ preventScroll: true });
+    app.querySelector(`.kiosk-sidebar [data-category="${category}"]`)?.focus({ preventScroll: true });
     return;
   }
   if (button.dataset.adminTab) {
@@ -1079,6 +1116,7 @@ if (admin) {
   await refreshAdmin();
 } else {
   document.body.classList.add('customer-kiosk');
+  window.addEventListener('resize', () => fitSidebar(app.querySelector('.kiosk-sidebar')));
   if (manual) {
     if (window.parent !== window) document.body.classList.add('manual-embedded');
   }
