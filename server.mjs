@@ -26,6 +26,8 @@ if (bindHost !== '127.0.0.1' && adminPassword.length < 12) {
 }
 const passwordHash = value => createHash('sha256').update(value).digest();
 const configuredPassword = passwordHash(adminPassword);
+const integrationKey = process.env.ORDER_API_KEY || '';
+const integrationKeyHash = /^[a-f0-9]{64}$/.test(integrationKey) ? passwordHash(integrationKey) : null;
 const adminSessions = new Map();
 const loginAttempts = new Map();
 const sessionSeconds = 8 * 60 * 60;
@@ -430,6 +432,9 @@ async function jsonBody(req, maxLength = 8192) {
 
 const files = {
   '/': ['index.html', 'text/html'],
+  '/api-docs': ['api-docs.html', 'text/html'],
+  '/api-docs/init.js': ['api-docs.js', 'text/javascript'],
+  '/api-docs/openapi.json': ['openapi.json', 'application/json; charset=utf-8'],
   '/admin': ['index.html', 'text/html'],
   '/app.js': ['app.js', 'text/javascript'],
   '/catalog.mjs': ['catalog.mjs', 'text/javascript'],
@@ -442,6 +447,10 @@ const files = {
   '/nutella.jpg': ['nutella.jpg', 'image/jpeg'],
   '/welcome.png': ['welcome.png', 'image/png'],
   '/styles.css': ['styles.css', 'text/css']
+};
+const swaggerFiles = {
+  '/api-docs/swagger-ui.css': ['swagger-ui.css', 'text/css'],
+  '/api-docs/swagger-ui-bundle.js': ['swagger-ui-bundle.js', 'text/javascript']
 };
 const send = (res, status, body) => res.writeHead(status, {
   'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store',
@@ -457,6 +466,22 @@ createServer(async (req, res) => {
     const local = ip === '::1' || ip.startsWith('127.');
     const onLan = lanAddress.test(ip);
     if (!local && !onLan) return send(res, 403, { error: 'Acesso restrito à rede local.' });
+    const apiDocs = path === '/api-docs' || path.startsWith('/api-docs/');
+    if (apiDocs) requireInput(local, 'Documentação disponível apenas neste computador.', 403);
+    if (path === '/api/integration/orders') {
+      requireInput(local, 'Integração disponível apenas neste computador.', 403);
+      requireInput(integrationKeyHash, 'Integração de pedidos indisponível.', 503);
+      const authorization = req.headers.authorization ?? '';
+      const key = /^Bearer ([a-f0-9]{64})$/i.exec(authorization)?.[1];
+      requireInput(key && timingSafeEqual(integrationKeyHash, passwordHash(key)), 'Chave de API inválida.', 401);
+      if (req.method !== 'POST') {
+        res.setHeader('Allow', 'POST');
+        return send(res, 405, { error: 'Use POST para lançar pedidos.' });
+      }
+      requireInput(req.headers['content-type']?.split(';')[0].trim().toLowerCase() === 'application/json',
+        'Envie o pedido como application/json.', 415);
+      return send(res, 200, checkout(await jsonBody(req), true));
+    }
     if (path === '/admin/login' && req.method === 'POST') return await login(req, res, ip);
     const session = adminSession(req);
     const administrative = path === '/admin' || path.startsWith('/api/admin/') || /\/prepare$/.test(path);
@@ -468,15 +493,19 @@ createServer(async (req, res) => {
       if (session.valid) adminSessions.delete(session.token);
       return res.writeHead(303, { Location: '/admin', 'Set-Cookie': `${sessionCookie}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0` }).end();
     }
-    if (req.method === 'GET' && Object.hasOwn(files, path)) {
-      const [name, type] = files[path];
+    const swaggerAsset = Object.hasOwn(swaggerFiles, path);
+    if (req.method === 'GET' && (swaggerAsset || Object.hasOwn(files, path))) {
+      const [name, type] = (swaggerAsset ? swaggerFiles : files)[path];
+      const asset = swaggerAsset ? new URL(name, import.meta.resolve('swagger-ui-dist'))
+        : new URL('./public/' + name, import.meta.url);
       return res.writeHead(200, {
         'Content-Type': type.startsWith('text/') ? type + '; charset=utf-8' : type,
         'Cache-Control': 'no-store',
-        'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors " +
+        'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; " +
+          (apiDocs ? "style-src 'self' 'unsafe-inline'; " : '') + "frame-ancestors " +
           (path === '/admin' && url.searchParams.has('novo') ? "'self'" : "'none'"),
         'X-Content-Type-Options': 'nosniff'
-      }).end(readFileSync(new URL('./public/' + name, import.meta.url)));
+      }).end(readFileSync(asset));
     }
     if (req.method === 'GET' && path === '/api/catalog') {
       const excluded = new Set(db.prepare('SELECT id FROM unavailable_products').all().map(row => row.id));

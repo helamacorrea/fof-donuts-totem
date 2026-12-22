@@ -1,0 +1,110 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "API de pedidos Fof Donuts",
+    "version": "1.0.0",
+    "description": "Integração para sistemas no mesmo computador do totem. Use Authorize com o valor de ORDER_API_KEY, sem o prefixo Bearer. Experimente com o servidor em modo mock. Em produção, executar o POST pode enviar uma cobrança real à Point."
+  },
+  "servers": [{ "url": "/" }],
+  "paths": {
+    "/api/catalog": {
+      "get": {
+        "summary": "Consultar o catálogo",
+        "description": "Use os IDs dos produtos disponíveis. A resposta inclui categorias, preços em centavos e grupos de opções personalizados quando cadastrados no painel.",
+        "responses": {
+          "200": {
+            "description": "Catálogo atual",
+            "content": { "application/json": { "schema": {
+              "type": "object",
+              "properties": {
+                "products": { "type": "array", "items": { "type": "object", "properties": {
+                  "id": { "type": "string" },
+                  "name": { "type": "string" },
+                  "cents": { "type": "integer" },
+                  "available": { "type": "boolean" }
+                } } },
+                "categories": { "type": "object", "additionalProperties": { "type": "string" } },
+                "archivedCategories": { "type": "array", "items": { "type": "string" } }
+              }
+            } } }
+          }
+        }
+      }
+    },
+    "/api/integration/orders": {
+      "post": {
+        "summary": "Lançar um pedido",
+        "description": "Cria o pedido e calcula o total no servidor. Reutilize o mesmo requestId ao repetir a chamada para o mesmo pedido. Crédito, débito e Pix entram na fila da Point. Use cash somente após receber em dinheiro.",
+        "security": [{ "orderKey": [] }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": {
+            "schema": { "$ref": "#/components/schemas/NewOrder" },
+            "example": {
+              "requestId": "c6bff9ea-910b-4fdf-b79e-a3140931526a",
+              "customer": "Maria",
+              "dining": "takeaway",
+              "method": "credit",
+              "items": [{ "id": "x-salada", "quantity": 1 }]
+            }
+          } }
+        },
+        "responses": {
+          "200": { "description": "Pedido registrado ou recuperado pelo requestId", "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/Order" } }
+          } },
+          "400": { "description": "Dados do pedido inválidos" },
+          "401": { "description": "Chave ausente ou inválida" },
+          "403": { "description": "Chamada feita de outro computador" },
+          "409": { "description": "Produto indisponível" },
+          "413": { "description": "Corpo da requisição excede o limite" },
+          "415": { "description": "Content-Type deve ser application/json" },
+          "503": { "description": "Integração indisponível no servidor" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "orderKey": { "type": "http", "scheme": "bearer", "description": "Chave ORDER_API_KEY do .env do totem." }
+    },
+    "schemas": {
+      "NewOrder": {
+        "type": "object",
+        "required": ["requestId", "customer", "method", "items"],
+        "properties": {
+          "requestId": { "type": "string", "format": "uuid", "description": "UUID único por pedido." },
+          "customer": { "type": "string", "minLength": 1, "maxLength": 60 },
+          "dining": { "type": "string", "nullable": true, "enum": ["here", "takeaway", null] },
+          "method": { "type": "string", "enum": ["credit", "debit", "pix", "cash"] },
+          "cpf": { "type": "string", "description": "CPF opcional do cliente." },
+          "phone": { "type": "string", "description": "Telefone opcional do cliente." },
+          "items": { "type": "array", "minItems": 1, "maxItems": 60, "items": {
+            "type": "object",
+            "required": ["id", "quantity"],
+            "properties": {
+              "id": { "type": "string", "description": "ID do produto no catálogo." },
+              "quantity": { "type": "integer", "minimum": 1, "maximum": 20 },
+              "nutella": { "type": "boolean", "default": false },
+              "without": { "type": "array", "items": { "type": "string" }, "description": "Nomes exatos dos ingredientes a retirar." },
+              "selections": { "type": "array", "description": "Uma lista de nomes por grupo, na ordem do produto. Exemplo para duas bolas de sorvete: [[\"Chocolate\"], [\"Creme\"]].",
+                "items": { "type": "array", "items": { "type": "string" } } }
+            }
+          } }
+        }
+      },
+      "Order": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "cents": { "type": "integer", "description": "Total em centavos calculado pelo totem." },
+          "payment": { "type": "object", "properties": {
+            "method": { "type": "string" },
+            "status": { "type": "string", "example": "queued" },
+            "terminalStatus": { "type": "string", "nullable": true }
+          } }
+        }
+      }
+    }
+  }
+}

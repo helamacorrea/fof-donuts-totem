@@ -120,6 +120,17 @@ input[type=radio] { accent-color: var(--pink); }
 
 .customer-kiosk { background: #fff8f2; }
 .customer-kiosk:has(.welcome) { min-height: 100dvh; cursor: pointer; }
+.touch-kiosk main {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+.touch-kiosk :is(input, textarea, [contenteditable="true"]) {
+  -webkit-user-select: text;
+  user-select: text;
+}
+.touch-kiosk :is(button, label, [data-product], .welcome) { touch-action: manipulation; }
+.touch-kiosk :is(button:not(:disabled), [data-product]):active { filter: brightness(.95); }
 .customer-kiosk main { max-width: 1040px; padding-bottom: 112px; }
 .customer-kiosk #mode { display: none; }
 .customer-kiosk button { min-height: 52px; }

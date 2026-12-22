@@ -1217,8 +1217,26 @@ if (admin) {
 } else {
   document.body.classList.add('customer-kiosk');
   window.addEventListener('resize', () => fitSidebar(app.querySelector('.kiosk-sidebar')));
+  const activeTouches = new Set();
+  let lastTouchEnd = -Infinity;
   if (manual) {
     if (window.parent !== window) document.body.classList.add('manual-embedded');
+  } else {
+    document.body.classList.add('touch-kiosk');
+    app.addEventListener('pointerdown', event => {
+      if (event.pointerType === 'touch') activeTouches.add(event.pointerId);
+    });
+    const endTouch = event => {
+      if (activeTouches.delete(event.pointerId)) lastTouchEnd = performance.now();
+    };
+    window.addEventListener('pointerup', endTouch, true);
+    window.addEventListener('pointercancel', endTouch, true);
+    app.addEventListener('contextmenu', event => {
+      if (!event.target.closest('input, textarea, [contenteditable="true"]')) event.preventDefault();
+    });
+    app.addEventListener('dragstart', event => {
+      if (event.target instanceof HTMLImageElement) event.preventDefault();
+    });
   }
   try {
     const data = await readCatalog();
@@ -1230,11 +1248,17 @@ if (admin) {
   } catch (error) {
     message(error.message || 'Não foi possível abrir o totem.');
   }
+  const canRefreshCatalog = () => !order && !inFlight && !activeTouches.size &&
+    performance.now() - lastTouchEnd > 350 &&
+    !app.querySelector('dialog[open], .name-keyboard:not([hidden])') && ['menu', 'review', 'pay'].includes(step);
+  let catalogNeedsRender = false;
   setInterval(async () => {
-    if (order || inFlight || app.querySelector('dialog[open], .name-keyboard:not([hidden])') || !['menu', 'review', 'pay'].includes(step)) return;
+    if (!canRefreshCatalog()) return;
     try {
       const { changed } = await readCatalog();
-      if (changed && !order && !inFlight) {
+      catalogNeedsRender ||= changed;
+      if (catalogNeedsRender && canRefreshCatalog()) {
+        catalogNeedsRender = false;
         if (step === 'menu') menu();
         if (['review', 'pay'].includes(step)) showBasket();
       }

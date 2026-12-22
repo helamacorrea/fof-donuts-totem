@@ -34,6 +34,26 @@ Por padrão, o servidor escuta apenas em `127.0.0.1`. Para acessar o painel de o
 
 [Criar aplicação Point](https://www.mercadopago.com.br/developers/pt/docs/mp-point/create-application) · [Testar com terminal virtual](https://www.mercadopago.com.br/developers/pt/docs/mp-point/integration-test)
 
+## Lançar pedidos pelo sistema de WhatsApp
+
+A documentação interativa fica em `http://127.0.0.1:3000/api-docs` no computador do totem. Para experimentar o envio, use o modo `mock`.
+
+O servidor de WhatsApp deve chamar `POST http://127.0.0.1:3000/api/integration/orders` no mesmo computador. Use a porta configurada no `.env` e envie `Content-Type: application/json` e `Authorization: Bearer <ORDER_API_KEY>`. Configure a mesma chave no ambiente privado dos dois servidores. Para gerar uma chave em outra instalação, execute `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"` e salve em `ORDER_API_KEY` no `.env` do totem.
+
+```json
+{
+  "requestId": "c6bff9ea-910b-4fdf-b79e-a3140931526a",
+  "customer": "Maria",
+  "dining": "takeaway",
+  "method": "credit",
+  "items": [{ "id": "x-salada", "quantity": 1 }]
+}
+```
+
+Gere um UUID novo por pedido e reutilize o mesmo ID com o mesmo conteúdo ao repetir uma chamada após falha de conexão. O catálogo em `GET /api/catalog` fornece os IDs dos itens. O servidor calcula o total. Para produtos com grupos de opções, passe `selections` como uma lista de listas de nomes, na ordem dos grupos. O fluxo também aceita `without` para retirar ingredientes e `nutella: true` nos donuts compatíveis.
+
+Informe `credit`, `debit` ou `pix` para colocar a cobrança na fila da Point. Use `cash` somente após receber em dinheiro, pois o pedido entra em preparo imediatamente. A resposta inclui o ID do pedido e o status inicial do pagamento. A confirmação chega pelo fluxo normal do painel.
+
 ## Diagnóstico de pagamentos
 
 Os eventos ficam em `data/sandbox-payments.jsonl` ou `data/mock-payments.jsonl`. Filtre pelo `attemptId` para acompanhar uma tentativa. Compare o recebimento da simulação (`simulation_requested`), a resposta da API (`provider_request` com `operation: simulate`), as consultas (`operation: poll`) e a confirmação gravada (`status_observed`). Os horários são em UTC. `durationMs` mede o tempo da chamada externa e `providerUpdatedAt` mostra o horário informado pelo Mercado Pago, quando disponível. Em falhas temporárias, `retryAt` registra quando a próxima consulta está prevista.
