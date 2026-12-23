@@ -15,9 +15,10 @@ function newRequestId() {
   const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
   return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
 }
-const methods = { pix: 'Pix', credit: 'Crédito', debit: 'Débito', cash: 'Dinheiro' };
+const methods = { pix: 'Pix', credit: 'Crédito', debit: 'Débito', cash: 'Dinheiro', pickup: 'Pagamento na retirada' };
 const diningLabels = { here: 'Comer aqui', takeaway: 'Para levar' };
 const labels = {
+  pay_at_pickup: 'A receber',
   queued: 'Na fila da maquininha',
   pending: 'Aguardando pagamento', canceling: 'Aguardando cancelamento',
   paid: 'Pagamento confirmado', declined: 'Pagamento recusado', canceled: 'Pagamento cancelado',
@@ -480,13 +481,13 @@ function formatDuration(milliseconds) {
   return (hours ? hours + ':' : '') + minutes + ':' + String(seconds % 60).padStart(2, '0');
 }
 function preparationTime(order) {
-  return order.preparation === 'delivered' && order.paidAt != null && order.deliveredAt >= order.paidAt
-    ? order.deliveredAt - order.paidAt : null;
+  return order.preparation === 'delivered' && order.preparingAt != null && order.deliveredAt >= order.preparingAt
+    ? order.deliveredAt - order.preparingAt : null;
 }
 function updateClocks() {
   const now = Date.now();
-  for (const clock of app.querySelectorAll('[data-paid-at]')) {
-    const elapsed = (Number(clock.dataset.deliveredAt) || now) - Number(clock.dataset.paidAt);
+  for (const clock of app.querySelectorAll('[data-preparing-at]')) {
+    const elapsed = (Number(clock.dataset.deliveredAt) || now) - Number(clock.dataset.preparingAt);
     clock.textContent = formatDuration(elapsed);
     clock.dataset.color = elapsed > 1_800_000 ? 'red' : elapsed > 900_000 ? 'orange' : 'green';
   }
@@ -560,6 +561,84 @@ async function loadHistory() {
   }
 }
 
+let whatsappPanel;
+let assistantHealth;
+function attendantNotice() {
+  if (!assistantHealth) return '';
+  const problems = [
+    assistantHealth.whatsapp !== 'connected' && (assistantHealth.whatsapp === 'connecting' ? 'WhatsApp conectando' : 'WhatsApp desconectado'),
+    !assistantHealth.codex && 'Codex desconectado',
+    !assistantHealth.active && 'atendimento desativado'
+  ].filter(Boolean);
+  return problems.length ? `<aside class="attendant-notice" role="status">
+    <span><strong>Atendente IA</strong> · ${problems.join(' · ')}</span>
+    <button class="secondary" data-admin-tab="assistant">Abrir Atendente IA</button>
+  </aside>` : '';
+}
+let whatsappGroups = [];
+let attendantCodexStatus;
+let attendantLoginUrl;
+
+function renderWhatsAppPanel() {
+  const state = whatsappPanel;
+  if (!state) return '<section class="panel" aria-live="polite">Carregando Atendente IA…</section>';
+  const connection = { connected: 'Conectado', connecting: 'Aguardando conexão', disconnected: 'Desconectado', error: 'Falha na conexão' };
+  return `<section class="assistant-panel">
+    <article class="panel">
+      <h2>WhatsApp</h2><p>${connection[state.status]}</p>
+      ${state.connectionMessage ? `<p role="status">${escapeHtml(state.connectionMessage)}</p>` : ''}
+      ${state.qr ? `<p>No WhatsApp, abra Aparelhos conectados → Conectar um aparelho e leia o QR Code.</p>
+        <img width="240" height="240" src="${escapeHtml(state.qr)}" alt="QR Code de pareamento do WhatsApp">` : ''}
+      <button class="secondary" data-whatsapp-action="${state.status === 'connected' || state.status === 'connecting' ? 'pause' : 'connect'}">${state.status === 'connected' || state.status === 'connecting' ? 'Pausar conexão' : 'Conectar WhatsApp'}</button>
+    </article>
+    <article class="panel">
+      <h2>Grupo de motoboys</h2>
+      <p>${state.group ? escapeHtml(state.group.name) : 'Nenhum grupo selecionado'}</p>
+      <button class="secondary" data-whatsapp-action="groups" ${state.status === 'connected' ? '' : 'disabled'}>Carregar grupos</button>
+      ${whatsappGroups.length ? `<form id="courier-group"><label>Grupo<select name="group">
+        <option value="">Nenhum</option>${whatsappGroups.map(group =>
+          `<option value="${escapeHtml(group.id)}" ${group.id === state.group?.id ? 'selected' : ''}>${escapeHtml(group.name)}</option>`).join('')}
+      </select></label><button class="secondary">Salvar grupo</button></form>` : ''}
+    </article>
+    <article class="panel">
+      <h2>Codex App Server</h2>
+      <p>${(assistantHealth?.codex ?? attendantCodexStatus?.connected) ? 'ChatGPT conectado' : 'Conecte sua conta do ChatGPT no computador do totem.'}</p>
+      <button class="secondary" data-whatsapp-action="codex-login">Conectar ChatGPT</button>
+      <button class="secondary" data-whatsapp-action="codex-status">Verificar conexão</button>
+      ${attendantLoginUrl ? `<p><a href="${escapeHtml(attendantLoginUrl)}" target="_blank" rel="noopener noreferrer">Abrir login do ChatGPT</a></p>` : ''}
+      <p>${state.active ? 'Respostas automáticas ativas' : 'Respostas automáticas pausadas'}</p>
+      ${!state.pixConfigured ? '<p>Configure a credencial e o caixa do QR dinâmico para usar Pix no WhatsApp.</p>' : ''}
+      <button class="primary" data-whatsapp-action="${state.active ? 'disable' : 'enable'}">${state.active ? 'Pausar respostas' : 'Ativar atendente'}</button>
+    </article>
+    <article class="panel">
+      <h2>Conversa de teste</h2>
+      <form id="attendant-test"><label>Número com DDD, com ou sem +55
+        <input type="tel" name="phone" required maxlength="30" value="${escapeHtml(state.testNumber ?? '')}" placeholder="+55 54 99999-9999">
+      </label><button class="secondary">Apagar histórico da conversa</button></form>
+    </article>
+    <article class="panel">
+      <h2>Pedidos aguardando pagamento</h2>
+      ${state.orders.length ? state.orders.map(order => `<article class="whatsapp-pending-order">
+        <strong>${escapeHtml(order.customer)} · ${money(order.cents)}</strong>
+        <p>${order.fulfillment === 'delivery' ? 'Tele-entrega · ' + escapeHtml(order.address) : 'Retirada'}
+          · ${order.paymentMethod === 'pix' ? (order.paid ? 'Pix confirmado' : 'Pix a confirmar') : 'Pagamento na retirada'}</p>
+        <ul>${order.items.map(itemText).join('')}</ul>
+        ${order.paymentMethod === 'pix' && !order.paid
+          ? `<button class="secondary" data-whatsapp-order="${order.id}" data-whatsapp-order-action="verify">Consultar Pix</button>` : ''}
+        ${order.paymentMethod === 'pickup' ? `<button class="primary" data-whatsapp-order="${order.id}"
+          data-whatsapp-order-action="confirm">Registrar pagamento na retirada</button>` : ''}
+      </article>`).join('') : '<p>Nenhum pedido aguardando pagamento.</p>'}
+    </article>
+  </section>`;
+}
+
+async function refreshWhatsAppPanel() {
+  const next = await api('/api/admin/whatsapp');
+  if (adminTab !== 'assistant' || JSON.stringify(whatsappPanel) === JSON.stringify(next)) return;
+  whatsappPanel = next;
+  if (!app.querySelector('#courier-group :focus, #attendant-test :focus')) showAdmin();
+}
+
 function showAdmin() {
   const focused = document.activeElement?.dataset.id;
   const preparing = adminOrders.filter(order => order.preparation !== 'delivered');
@@ -572,7 +651,7 @@ function showAdmin() {
   const pages = Math.max(1, Math.ceil(orders.length / size));
   adminPage = Math.min(adminPage, pages - 1);
   const tabs = { preparing: `Em preparo (${preparing.length})`, delivered: `Entregues (${delivered.length})`,
-    payments: `Pagamentos (${paymentQueue.length})`, stock: 'Produtos', history: 'Histórico' };
+    payments: `Pagamentos (${paymentQueue.length})`, stock: 'Produtos', history: 'Histórico', assistant: 'Atendente IA' };
   app.innerHTML = `<div class="admin-toolbar"><h1>Painel da loja</h1>
     <button class="new-manual-order" data-manual="new">+ Pedido manual</button>
     <nav class="category-nav" aria-label="Painel">${Object.entries(tabs).map(([id, label]) =>
@@ -583,6 +662,7 @@ function showAdmin() {
       <span>${adminPage + 1} / ${pages}</span>
       <button data-page="1" aria-label="Próxima página" ${adminPage + 1 < pages ? '' : 'disabled'}>›</button>
     </div>` : ''}</div>
+    ${adminTab === 'preparing' ? attendantNotice() : ''}
     ${adminTab === 'stock' ? `<div class="stock-toolbar"><button class="secondary" data-edit-product="new" ${Object.keys(categories).length ? '' : 'disabled'}>+ Novo produto</button>
       <button class="secondary" data-manage-categories>Categorias</button>
       <label for="stock-category">Categoria</label>
@@ -599,15 +679,20 @@ function showAdmin() {
         <button class="secondary" data-manual="${order.id}">Acompanhar pagamento</button></article>`).join('')}</div>`
       : '<p class="muted">Nenhum pagamento na fila.</p>')
     : adminTab === 'history' ? renderHistory()
+    : adminTab === 'assistant' ? renderWhatsAppPanel()
     : orders.length ? `<div class="order-grid">${orders.slice(adminPage * size, (adminPage + 1) * size).map(order =>
       `<article class="queue-card"><div class="queue-heading"><button class="queue-details" data-details="${order.id}" aria-label="Detalhes de ${escapeHtml(order.customer)}">
         <span class="thumb-stack">${order.items.slice(0, 3).map(item => foodImage(itemImage(item))).join('')}</span>
         <strong title="${escapeHtml(order.customer)}">${escapeHtml(order.customer)}</strong></button>
-        ${order.paidAt && (adminTab === 'preparing' || order.deliveredAt) ? `<time class="queue-clock" data-paid-at="${order.paidAt}"
+        ${order.preparingAt && (adminTab === 'preparing' || order.deliveredAt) ? `<time class="queue-clock" data-preparing-at="${order.preparingAt}"
           data-delivered-at="${order.deliveredAt ?? ''}" aria-label="Tempo de preparo"></time>` : ''}</div>
         <ul>${order.items.map((item, index) => queueItem(order, item, index)).join('')}</ul>
         <div class="queue-footer">
-          ${diningBadge(order.dining)}
+          ${order.delivery ? '🏍️ Tele-entrega' : diningBadge(order.dining)}
+          ${adminTab === 'preparing' && order.delivery ? `<button class="secondary" data-whatsapp-order="${order.id}"
+            data-whatsapp-order-action="courier" aria-label="Enviar endereço ao grupo de motoboys" ${order.delivery.sent ? 'disabled' : ''}>${order.delivery.sent ? 'Enviado' : '🏍️ Enviar'}</button>` : ''}
+          ${adminTab === 'preparing' && order.payment.status === 'pay_at_pickup' ? `<button class="payment-pending-badge"
+            data-whatsapp-order="${order.id}" data-whatsapp-order-action="received">Pagamento pendente</button>` : ''}
           ${adminTab === 'preparing' ? `<button class="deliver" data-id="${order.id}" aria-label="Marcar pedido de ${escapeHtml(order.customer)} como entregue">Entregue</button>` : ''}
         </div></article>`).join('')}</div>`
     : '<p class="muted">Nenhum pedido nesta etapa.</p>'}
@@ -773,9 +858,10 @@ async function refreshAdmin() {
     setMode(data.mode);
     document.querySelector('#admin-logout').hidden = !data.authEnabled;
     const addressChanged = adminLanUrl !== (data.adminLanUrl ?? null);
-    const current = JSON.stringify([localDay(new Date()), data.orders, data.paymentQueue, data.preparedItems, products, categories, [...archivedCategories], data.adminLanUrl]);
+    const current = JSON.stringify([localDay(new Date()), data.orders, data.paymentQueue, data.preparedItems, products, categories, [...archivedCategories], data.adminLanUrl, data.attendantHealth]);
     if (snapshot !== current && !inFlight && !document.querySelector('dialog[open]')) {
       snapshot = current;
+      assistantHealth = data.attendantHealth;
       adminOrders = data.orders;
       paymentQueue = data.paymentQueue ?? [];
       checkedItems = new Set(data.preparedItems ?? []);
@@ -805,6 +891,21 @@ app.addEventListener('submit', event => {
   if (event.target.method === 'dialog') return;
   event.preventDefault();
   const form = event.target;
+  if (form.id === 'attendant-test') {
+    runAction(event.submitter, async () => {
+      const result = await api('/api/admin/whatsapp/reset-conversation', { phone: form.elements.phone.value });
+      await refreshWhatsAppPanel();
+      message(result.deleted ? 'Conversa reiniciada. Envie uma nova mensagem pelo WhatsApp.' : 'Nenhuma conversa encontrada para esse número.');
+    });
+    return;
+  }
+  if (form.id === 'courier-group') {
+    runAction(event.submitter, async () => {
+      await api('/api/admin/whatsapp', { action: 'group', groupId: form.elements.group.value || null });
+      await refreshWhatsAppPanel();
+    });
+    return;
+  }
   if (form.id === 'create-category') {
     const name = new FormData(form).get('name');
     return changeCategory(event.submitter, () => api('/api/admin/categories', { name }));
@@ -922,6 +1023,35 @@ app.addEventListener('click', async event => {
     return;
   }
   if (!button) return;
+  if (button.dataset.whatsappAction) {
+    return runAction(button, async () => {
+      const action = button.dataset.whatsappAction;
+      if (action === 'codex-login') {
+        const data = await api('/api/admin/whatsapp/codex', {});
+        attendantLoginUrl = data.url;
+        showAdmin();
+      } else if (action === 'codex-status') {
+        attendantCodexStatus = await api('/api/admin/whatsapp/codex');
+        if (attendantCodexStatus.connected) attendantLoginUrl = null;
+        showAdmin();
+      } else if (action === 'groups') {
+        whatsappGroups = await api('/api/admin/whatsapp/groups');
+        showAdmin();
+      } else {
+        await api('/api/admin/whatsapp', { action });
+        await refreshWhatsAppPanel();
+      }
+    });
+  }
+  if (button.dataset.whatsappOrder) {
+    return runAction(button, async () => {
+      const action = button.dataset.whatsappOrderAction;
+      const result = await api('/api/admin/whatsapp/orders/' + button.dataset.whatsappOrder + '/' + action, {});
+      if (action === 'courier' || action === 'received') await refreshAdmin();
+      else await refreshWhatsAppPanel();
+      if (action === 'verify' && !result.paid) message('Pix ainda não confirmado.');
+    });
+  }
   if (button.dataset.historyArchiveView !== undefined) {
     historyArchived = button.dataset.historyArchiveView === '1';
     historyOrders = null;
@@ -1023,6 +1153,7 @@ app.addEventListener('click', async event => {
     adminPage = 0;
     showAdmin();
     if (adminTab === 'history') loadHistory();
+    if (adminTab === 'assistant') refreshWhatsAppPanel().catch(error => message(error.message));
     return app.querySelector(`[data-admin-tab="${adminTab}"]`)?.focus();
   }
   if (button.dataset.manual) {
@@ -1184,6 +1315,11 @@ app.addEventListener('change', async event => {
 if (admin) {
   document.body.classList.add('store-admin');
   setInterval(updateClocks, 1000);
+  setInterval(() => {
+    if (adminTab === 'assistant' && !inFlight && !app.querySelector('#courier-group :focus, #attendant-test :focus')) {
+      refreshWhatsAppPanel().catch(() => {});
+    }
+  }, 3000);
   document.querySelector('#manual-order').addEventListener('close', event => {
     event.target.querySelector('iframe').removeAttribute('src');
     refreshAdmin();

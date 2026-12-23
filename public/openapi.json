@@ -31,10 +31,15 @@
         }
       }
     },
+    "/api/integration/catalog": {"get":{"summary":"Consultar produtos disponíveis e suas opções","security":[{"orderKey":[]}],"responses":{"200":{"description":"Catálogo ativo"},"401":{"description":"Chave inválida"}}}},
+    "/api/integration/menus/donuts.png": {"get":{"summary":"Gerar cardápio de donuts","security":[{"orderKey":[]}],"responses":{"200":{"description":"Imagem do cardápio atual","content":{"image/png":{"schema":{"type":"string","format":"binary"}}}},"401":{"description":"Chave inválida"}}}},
+    "/api/integration/menus/xis.png": {"get":{"summary":"Gerar cardápio de xis","security":[{"orderKey":[]}],"responses":{"200":{"description":"Imagem do cardápio atual","content":{"image/png":{"schema":{"type":"string","format":"binary"}}}},"401":{"description":"Chave inválida"}}}},
+    "/api/integration/orders/quote": {"post":{"summary":"Calcular orçamento do WhatsApp","security":[{"orderKey":[]}],"requestBody":{"required":true,"content":{"application/json":{"example":{"fulfillment":"delivery","items":[{"id":"x-salada","quantity":1}]}}}},"responses":{"200":{"description":"Total e resumo do pedido"},"409":{"description":"Produto indisponível"}}}},
+    "/api/integration/orders/whatsapp/{requestId}": {"get":{"summary":"Consultar pedido do WhatsApp e status do Pix","security":[{"orderKey":[]}],"parameters":[{"name":"requestId","in":"path","required":true,"schema":{"type":"string","format":"uuid"}}],"responses":{"200":{"description":"Estado do pedido"},"404":{"description":"Pedido não encontrado"}}}},
     "/api/integration/orders": {
       "post": {
         "summary": "Lançar um pedido",
-        "description": "Cria o pedido e calcula o total no servidor. Reutilize o mesmo requestId ao repetir a chamada para o mesmo pedido. Crédito, débito e Pix entram na fila da Point. Use cash somente após receber em dinheiro.",
+        "description": "Cria o pedido e calcula o total no servidor. Reutilize o mesmo requestId ao repetir a chamada para o mesmo pedido. Crédito, débito e Pix entram na fila da Point. Use cash somente após receber em dinheiro. Com channel=whatsapp, envie fulfillment (delivery ou pickup) e paymentMethod (pix ou pickup) para aguardar pagamento. O Pix por WhatsApp usa QR dinâmico e a entrega exige address em Farroupilha.",
         "security": [{ "orderKey": [] }],
         "requestBody": {
           "required": true,
@@ -71,8 +76,14 @@
     "schemas": {
       "NewOrder": {
         "type": "object",
-        "required": ["requestId", "customer", "method", "items"],
+        "required": ["requestId", "customer", "items"],
+        "anyOf": [{ "required": ["method"] }, { "required": ["channel", "fulfillment", "paymentMethod"] }],
         "properties": {
+          "channel": { "type": "string", "enum": ["whatsapp"] },
+          "fulfillment": { "type": "string", "enum": ["delivery", "pickup"] },
+          "paymentMethod": { "type": "string", "enum": ["pix", "pickup"] },
+          "address": { "type": "string" },
+          "expectedCents": { "type": "integer" },
           "requestId": { "type": "string", "format": "uuid", "description": "UUID único por pedido." },
           "customer": { "type": "string", "minLength": 1, "maxLength": 60 },
           "dining": { "type": "string", "nullable": true, "enum": ["here", "takeaway", null] },

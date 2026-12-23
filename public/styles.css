@@ -443,6 +443,11 @@ input[type="password"] { width: 100%; min-height: 46px; border: 1px solid var(--
 .store-admin { background: #fff8ee; color: #2b1720; }
 .store-admin nav { font-size: 1rem; }
 .store-admin .admin-toolbar { gap: 8px 12px; }
+.assistant-panel { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr)); }
+.assistant-panel .panel { padding: 16px; }
+.assistant-panel h2 { margin-block-start: 0; }
+.assistant-panel .panel:last-child { grid-column: 1 / -1; }
+.whatsapp-pending-order { border-top: 1px solid var(--line); padding: 12px 0; }
 .store-admin .admin-toolbar h1 { font-size: 1.45rem; }
 .store-admin button, .store-admin select { min-height: 44px; }
 .admin-toolbar .category-nav button { font-size: 1rem; border-color: #835d66; }
@@ -550,6 +555,28 @@ input[type="password"] { width: 100%; min-height: 46px; border: 1px solid var(--
   font-weight: 800;
 }
 .store-admin .queue-footer { flex-wrap: wrap; }
+.store-admin .queue-footer .payment-pending-badge {
+  flex: 0 1 auto;
+  max-width: 86px;
+  padding: 4px 6px;
+  font-size: .74rem;
+  line-height: 1.05;
+  background: #a91830;
+  color: #fff;
+}
+.attendant-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  margin-bottom: 8px;
+  padding: 6px 10px;
+  border: 1px solid #a91830;
+  border-radius: 8px;
+  background: #fff1f2;
+  color: #8a1328;
+}
 .store-admin .queue-card { grid-template-rows: minmax(44px, auto) 1fr minmax(44px, auto); }
 
 .product[data-product], .basket-review { cursor: pointer; }

@@ -54,6 +54,22 @@ Gere um UUID novo por pedido e reutilize o mesmo ID com o mesmo conteúdo ao rep
 
 Informe `credit`, `debit` ou `pix` para colocar a cobrança na fila da Point. Use `cash` somente após receber em dinheiro, pois o pedido entra em preparo imediatamente. A resposta inclui o ID do pedido e o status inicial do pagamento. A confirmação chega pelo fluxo normal do painel.
 
+## Atendente IA no WhatsApp
+
+No computador do totem, instale as dependências com `npm install` e disponibilize o Codex CLI no PATH. Abra **Painel da loja → Atendente IA**, conecte o WhatsApp pelo QR Code de **Aparelhos conectados**, depois use **Conectar ChatGPT → Abrir login do ChatGPT**. O login abre no navegador e fica separado da conta que o Codex já usa para desenvolvimento. Nos próximos inícios, o totem restaura o vínculo salvo do Baileys e verifica a sessão do Codex. O atendimento volta automaticamente quando as conexões e a integração estão disponíveis, salvo se tiver sido pausado no painel. A aba **Em preparo** indica quando alguma parte está desconectada ou pausada.
+
+Para Pix no WhatsApp, configure uma integração de QR Code do Mercado Pago e o ID externo de um caixa associado à loja. Em produção, use `MP_WHATSAPP_PIX_ACCESS_TOKEN` e `MP_WHATSAPP_QR_POS_ID`. Em sandbox, use `MP_WHATSAPP_PIX_TEST_ACCESS_TOKEN` e `MP_WHATSAPP_QR_TEST_POS_ID`. A API de QR dinâmico gera o Pix Copia e Cola sem pedir e-mail ao cliente. O modo mock aceita pedidos de retirada pela API e não cria Pix no Mercado Pago.
+
+Os pedidos pelo WhatsApp aparecem em **Atendente IA** enquanto aguardam pagamento. Após a compensação do Pix, o pedido entra automaticamente em **Em preparo**. A entrega em Farroupilha soma R$ 10,00. Um pedido com pagamento na retirada entra em preparo quando a loja registra o recebimento. Selecione o grupo de motoboys na aba e use **🏍️ Enviar** no cartão de entrega aprovado.
+
+Use a chave Bearer da integração nas rotas abaixo. O atendimento usa essas mesmas rotas.
+
+- `GET /api/integration/catalog` retorna somente produtos disponíveis e inclui as opções para montar cada item.
+- `GET /api/integration/menus/donuts.png` e `GET /api/integration/menus/xis.png` geram imagens do catálogo ativo.
+- `POST /api/integration/orders/quote` recebe `items` e `fulfillment` (`pickup` ou `delivery`) e calcula o preço.
+- `POST /api/integration/orders` com `channel: "whatsapp"` recebe `requestId`, `customer`, `items`, `fulfillment` e `paymentMethod` (`pix` ou `pickup`). Para entrega, envie também `address` com a cidade de Farroupilha. Envie `expectedCents` do orçamento para que uma mudança de preço bloqueie o envio.
+- `GET /api/integration/orders/whatsapp/{requestId}` consulta o estado do pedido. Se um Pix de retirada ainda está pendente, `POST /api/integration/orders/whatsapp/{requestId}/pickup` cancela o Pix antes de mudar para pagamento no balcão.
+
 ## Diagnóstico de pagamentos
 
 Os eventos ficam em `data/sandbox-payments.jsonl` ou `data/mock-payments.jsonl`. Filtre pelo `attemptId` para acompanhar uma tentativa. Compare o recebimento da simulação (`simulation_requested`), a resposta da API (`provider_request` com `operation: simulate`), as consultas (`operation: poll`) e a confirmação gravada (`status_observed`). Os horários são em UTC. `durationMs` mede o tempo da chamada externa e `providerUpdatedAt` mostra o horário informado pelo Mercado Pago, quando disponível. Em falhas temporárias, `retryAt` registra quando a próxima consulta está prevista.

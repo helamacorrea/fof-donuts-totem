@@ -4,7 +4,12 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import { methods, mercadoPago, ProviderError } from './payments.mjs';
-import { products as defaultProducts, categories, priceCart, isDonut, ingredients, resolveChoices, legacySelections } from './public/catalog.mjs';
+import { products as defaultProducts, categories, priceCart, isDonut, ingredients, resolveChoices, legacySelections,
+  productChoiceGroups, customizationLabel } from './public/catalog.mjs';
+import { renderWhatsAppMenu } from './whatsapp-menu.mjs';
+import { createWhatsAppConnection } from './whatsapp.mjs';
+import { createAttendantCodex } from './attendant-codex.mjs';
+import { createAttendant } from './whatsapp-attendant.mjs';
 
 const mode = process.env.PAYMENT_MODE || 'mock';
 const bindHost = process.env.HOST || '127.0.0.1';
@@ -132,6 +137,12 @@ db.exec(`
   CREATE UNIQUE INDEX IF NOT EXISTS one_open_payment ON attempts ((1))
     WHERE status IN ('pending', 'canceling', 'review');
   CREATE TABLE IF NOT EXISTS unavailable_products (id TEXT PRIMARY KEY);
+  CREATE TABLE IF NOT EXISTS whatsapp_orders (
+    id TEXT PRIMARY KEY, customer TEXT NOT NULL, items TEXT NOT NULL, cents INTEGER NOT NULL,
+    fulfillment TEXT NOT NULL, address TEXT, email TEXT, created_at INTEGER NOT NULL,
+    payment_method TEXT NOT NULL DEFAULT 'pickup',
+    provider_id TEXT UNIQUE, pix_code TEXT, paid_at INTEGER, confirmed_at INTEGER, courier_sent_at INTEGER
+  );
   CREATE TABLE IF NOT EXISTS product_changes (id TEXT PRIMARY KEY, product TEXT);
   CREATE TABLE IF NOT EXISTS archived_categories (id TEXT PRIMARY KEY);
   CREATE TABLE IF NOT EXISTS category_changes (id TEXT PRIMARY KEY, name TEXT);
@@ -141,11 +152,55 @@ db.exec(`
     PRIMARY KEY (order_id, item_index)
   );
 `);
+if (!db.prepare('PRAGMA table_info(whatsapp_orders)').all().some(column => column.name === 'payment_method')) {
+  db.exec(`BEGIN IMMEDIATE;
+    ALTER TABLE whatsapp_orders ADD COLUMN payment_method TEXT NOT NULL DEFAULT 'pickup';
+    UPDATE whatsapp_orders SET payment_method='pix' WHERE email IS NOT NULL;
+    COMMIT;`);
+}
+const codexAttendant = createAttendantCodex();
+const attendant = createAttendant({ db, codex: codexAttendant, async localApi(path, body) {
+  const response = await fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/api/integration' + path, {
+    method: body ? 'POST' : 'GET', signal: AbortSignal.timeout(12000),
+    headers: { Authorization: 'Bearer ' + integrationKey, 'Content-Type': 'application/json' },
+    ...(body ? { body: JSON.stringify(body) } : {})
+  });
+  if (!response.ok) {
+    throw new HttpError(response.status, 'Falha na API de pedidos.');
+  }
+  return path.endsWith('.png') ? Buffer.from(await response.arrayBuffer()) : response.json();
+} });
+const whatsapp = createWhatsAppConnection(db, message => attendant.reply(message));
+const readPreference = key => db.prepare('SELECT value FROM attendant_settings WHERE key=?').get(key)?.value;
+const savePreference = (key, on) => db.prepare('INSERT OR REPLACE INTO attendant_settings VALUES (?, ?)').run(key, on ? '1' : '0');
+let codexConnected = false;
+let checkingAttendant = false;
+function attendantHealth() {
+  return { whatsapp: whatsapp.connectionStatus, codex: codexConnected, active: attendant.active };
+}
+async function restoreAttendant() {
+  if (checkingAttendant) return;
+  checkingAttendant = true;
+  try {
+    const wantsReplies = readPreference('auto_replies') !== '0';
+    const wantsWhatsApp = readPreference('auto_whatsapp') !== '0';
+    if (wantsReplies && whatsapp.hasSavedSession) {
+      codexConnected = (await codexAttendant.status()).connected;
+    }
+    attendant.setActive(wantsReplies && wantsWhatsApp && whatsapp.connectionStatus === 'connected' &&
+      codexConnected && !!integrationKeyHash && whatsappPixConfigured);
+  } catch {
+    codexConnected = false;
+    attendant.setActive(false);
+  } finally {
+    checkingAttendant = false;
+  }
+}
 if (!db.prepare('PRAGMA table_info(orders)').all().some(column => column.name === 'dining')) {
   db.exec("ALTER TABLE orders ADD COLUMN dining TEXT CHECK (dining IN ('here', 'takeaway'))");
 }
 const orderColumns = db.prepare('PRAGMA table_info(orders)').all();
-for (const column of ['paid_at', 'delivered_at', 'archived_at']) {
+for (const column of ['paid_at', 'delivered_at', 'archived_at', 'preparing_at']) {
   if (!orderColumns.some(field => field.name === column)) db.exec('ALTER TABLE orders ADD COLUMN ' + column + ' INTEGER');
 }
 if (!orderColumns.some(field => field.name === 'source')) {
@@ -209,6 +264,9 @@ const publicOrder = row => {
     id: row.id, customer: row.customer, dining: row.dining, items: JSON.parse(row.items), cents: row.cents,
     createdAt: row.created_at,
     source: row.source ?? (attempt.method === 'cash' ? 'manual' : null),
+    preparingAt: row.preparing_at ?? (row.preparation
+      ? db.prepare('SELECT confirmed_at FROM whatsapp_orders WHERE id=?').get(row.id)?.confirmed_at ??
+        row.paid_at ?? Math.max(row.created_at, attempt.next_at - 3000) : null),
     paidAt: row.paid_at ?? (attempt.status === 'paid' ? Math.max(row.created_at, attempt.next_at - 3000) : null),
     deliveredAt: row.delivered_at,
     preparation: row.preparation, payment: { requestId: attempt.request_id, method: attempt.method, status: attempt.status,
@@ -239,6 +297,29 @@ function checkout({ requestId, customer, items, method, dining = null, cpf = '',
   requireInput(dining === null || dining === 'here' || dining === 'takeaway', 'Confira onde vai consumir.');
   const name = typeof customer === 'string' ? customer.trim().replace(/\s+/g, ' ') : '';
   requireInput(name.length > 0 && name.length <= 60, 'Informe um nome de até 60 caracteres.');
+  const { lines, total } = pricedItems(items);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    checkAvailability(lines);
+    db.prepare(`INSERT INTO orders (id, customer, items, cents, created_at, dining, source, customer_cpf, customer_phone)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(requestId, name, JSON.stringify(lines), total, Date.now(), dining, manual ? 'manual' : 'kiosk', contact.cpf, contact.phone);
+    if (cash) {
+      const now = Date.now();
+      db.prepare("INSERT INTO attempts (id, order_id, request_id, method, status, next_at, created_at) VALUES (?, ?, ?, 'cash', 'paid', ?, ?)")
+        .run(randomUUID(), requestId, requestId, now, now);
+      db.prepare("UPDATE orders SET preparation='preparing', paid_at=?, preparing_at=? WHERE id=?").run(now, now, requestId);
+    } else addAttempt(requestId, requestId, method);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+  logPayment(cash ? 'cash_received' : 'attempt_queued', latest(requestId));
+  schedule();
+  return publicOrder(findOrder(requestId));
+}
+function pricedItems(items) {
   requireInput(Array.isArray(items) && items.length > 0 && items.length <= 60, 'Confira o carrinho.');
   const used = new Set();
   const products = currentProducts();
@@ -261,26 +342,166 @@ function checkout({ requestId, customer, items, method, dining = null, cpf = '',
   });
   const { total, issue } = priceCart(lines);
   requireInput(!issue, issue);
+  return { lines, total };
+}
+const whatsappOrder = id => db.prepare('SELECT * FROM whatsapp_orders WHERE id=?').get(id);
+const whatsappDeliveryFee = 1000;
+const whatsappPixToken = production ? process.env.MP_WHATSAPP_PIX_ACCESS_TOKEN
+  : mode === 'sandbox' ? process.env.MP_WHATSAPP_PIX_TEST_ACCESS_TOKEN : null;
+const whatsappQrPos = production ? process.env.MP_WHATSAPP_QR_POS_ID
+  : mode === 'sandbox' ? process.env.MP_WHATSAPP_QR_TEST_POS_ID : null;
+const whatsappPixConfigured = !!(whatsappPixToken && whatsappQrPos);
+const courierSending = new Set();
+
+async function onlinePix(path, options = {}) {
+  requireInput(whatsappPixToken, 'Configure a credencial do Pix do WhatsApp.', 503);
+  let response;
+  try {
+    response = await fetch('https://api.mercadopago.com/v1/orders' + path, {
+      ...options, signal: AbortSignal.timeout(8000),
+      headers: { Authorization: 'Bearer ' + whatsappPixToken, 'Content-Type': 'application/json', ...options.headers }
+    });
+  } catch {
+    throw new HttpError(502, 'O Mercado Pago não respondeu. Repita com o mesmo requestId.');
+  }
+  requireInput(response.ok, 'O Mercado Pago retornou HTTP ' + response.status + ' no Pix do WhatsApp.', response.status === 429 ? 429 : 502);
+  return response.json();
+}
+function whatsappOrderView(row) {
+  return {
+    id: row.id, customer: row.customer, items: JSON.parse(row.items), cents: row.cents,
+    fulfillment: row.fulfillment, address: row.address, paid: !!row.paid_at,
+    paymentMethod: row.payment_method, confirmed: !!row.confirmed_at, pixCode: row.pix_code,
+    pixExpired: row.pixExpired === true
+  };
+}
+async function registerWhatsAppOrder(body) {
+  const { requestId, customer, items, fulfillment, paymentMethod, address } = body;
+  requireInput(uuid(requestId), 'Informe um requestId válido.');
+  let row = whatsappOrder(requestId);
+  if (!row) {
+    requireInput(typeof customer === 'string' && customer.trim().length > 0 && customer.trim().length <= 60,
+      'Informe o nome do cliente.');
+    requireInput(['pickup', 'delivery'].includes(fulfillment) && ['pix', 'pickup'].includes(paymentMethod) &&
+      (fulfillment !== 'delivery' || paymentMethod === 'pix'), 'Tele-entrega aceita apenas Pix.');
+    requireInput(fulfillment !== 'delivery' || (typeof address === 'string' && address.trim().length <= 240 &&
+      /farroupilha/i.test(address)), 'Informe o endereço completo de Farroupilha.');
+    if (paymentMethod === 'pix') requireInput(whatsappPixConfigured, 'Configure a credencial e o caixa do QR dinâmico do WhatsApp.', 503);
+    const { lines, total } = pricedItems(items);
+    checkAvailability(lines);
+    const cents = total + (fulfillment === 'delivery' ? whatsappDeliveryFee : 0);
+    requireInput(body.expectedCents === undefined || body.expectedCents === cents, 'O total mudou. Revise o pedido.', 409);
+    db.prepare(`INSERT INTO whatsapp_orders (id, customer, items, cents, fulfillment, address, payment_method, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(requestId, customer.trim(), JSON.stringify(lines),
+      cents, fulfillment,
+      fulfillment === 'delivery' ? address.trim() : null, paymentMethod, Date.now());
+    row = whatsappOrder(requestId);
+  }
+  if (row.payment_method === 'pix' && !row.provider_id) {
+    requireInput(whatsappPixConfigured, 'Configure a credencial e o caixa do QR dinâmico do WhatsApp.', 503);
+    requireInput(!row.email, 'Este pedido antigo precisa ser conferido pela loja antes de emitir outro Pix.', 503);
+    const amount = (row.cents / 100).toFixed(2);
+    const providerOrder = await onlinePix('', {
+      method: 'POST', headers: { 'X-Idempotency-Key': row.id },
+      body: JSON.stringify({
+        type: 'qr', total_amount: amount, external_reference: row.id, expiration_time: 'PT30M',
+        config: { qr: { external_pos_id: whatsappQrPos, mode: 'dynamic' } },
+        transactions: { payments: [{ amount }] }
+      })
+    });
+    const qr = providerOrder.type_response?.qr_data;
+    requireInput(typeof providerOrder.id === 'string' && providerOrder.external_reference === row.id,
+      'O Mercado Pago não retornou uma ordem correspondente ao pedido.', 502);
+    const pix = typeof qr === 'string' && /^000201/i.test(qr) && /0014br\.gov\.bcb\.pix/i.test(qr) ? qr : null;
+    db.prepare('UPDATE whatsapp_orders SET provider_id=?, pix_code=? WHERE id=?').run(providerOrder.id, pix, row.id);
+    row = whatsappOrder(row.id);
+  }
+  requireInput(row.payment_method !== 'pix' || row.pix_code, 'O Mercado Pago não retornou um Pix Copia e Cola compatível.', 502);
+  if (row.payment_method === 'pickup') await confirmWhatsAppOrder(row, 'unpaid_pickup');
+  return whatsappOrderView(whatsappOrder(row.id));
+}
+async function verifyWhatsAppPix(row) {
+  if (row.payment_method !== 'pix' || !row.provider_id || row.paid_at) return row;
+  const order = await onlinePix('/' + encodeURIComponent(row.provider_id));
+  if (order.id === row.provider_id && order.external_reference === row.id && order.status === 'expired') {
+    return { ...row, pixExpired: true };
+  }
+  const payment = order.transactions?.payments?.[0];
+  if (order.id === row.provider_id && order.external_reference === row.id && order.status === 'processed' &&
+      payment?.status === 'processed' && payment.status_detail === 'accredited' &&
+      payment.payment_method?.id === 'pix' && Number(payment.amount) === row.cents / 100 &&
+      Number(payment.paid_amount ?? payment.amount) === row.cents / 100) {
+    db.prepare('UPDATE whatsapp_orders SET paid_at=? WHERE id=? AND paid_at IS NULL').run(Date.now(), row.id);
+    const paid = whatsappOrder(row.id);
+    await confirmWhatsAppOrder(paid);
+    return whatsappOrder(row.id);
+  }
+  return row;
+}
+let checkingWhatsAppPix = false;
+let lastWhatsAppPixRow = 0;
+setInterval(async () => {
+  if (!whatsappPixToken || checkingWhatsAppPix) return;
+  checkingWhatsAppPix = true;
+  try {
+    const pending = db.prepare(`SELECT rowid, * FROM whatsapp_orders
+      WHERE rowid > ? AND payment_method='pix' AND provider_id IS NOT NULL AND confirmed_at IS NULL
+        AND (paid_at IS NOT NULL OR created_at >= ?)
+      ORDER BY rowid LIMIT 5`).all(lastWhatsAppPixRow, Date.now() - 35 * 60_000);
+    if (!pending.length) lastWhatsAppPixRow = 0;
+    for (const row of pending) {
+      lastWhatsAppPixRow = row.rowid;
+      if (row.paid_at) await confirmWhatsAppOrder(row);
+      else await verifyWhatsAppPix(row);
+    }
+  } catch (error) {
+    console.warn('Consulta do Pix WhatsApp:', error.status ?? error.name);
+  } finally {
+    checkingWhatsAppPix = false;
+  }
+}, 30000).unref();
+async function switchWhatsAppToPickup(row) {
+  if (row.payment_method === 'pickup') {
+    await confirmWhatsAppOrder(row, 'unpaid_pickup');
+    return whatsappOrderView(whatsappOrder(row.id));
+  }
+  requireInput(!row.confirmed_at && !row.paid_at, 'Só pedidos ainda não pagos permitem essa alteração.', 409);
+  requireInput(row.provider_id && !(await verifyWhatsAppPix(row)).paid_at,
+    'O pedido já foi pago ou ainda não possui Pix ativo.', 409);
+  const result = await onlinePix('/' + encodeURIComponent(row.provider_id) + '/cancel', {
+    method: 'POST', headers: { 'X-Idempotency-Key': 'pickup-' + row.id }
+  });
+  requireInput(result.id === row.provider_id && result.status === 'canceled', 'O cancelamento do Pix ainda não foi confirmado.', 409);
+  const updated = db.prepare(`UPDATE whatsapp_orders SET payment_method='pickup', email=NULL, pix_code=NULL,
+    fulfillment='pickup', address=NULL, cents=cents-? WHERE id=? AND payment_method='pix' AND paid_at IS NULL AND confirmed_at IS NULL`)
+    .run(row.fulfillment === 'delivery' ? whatsappDeliveryFee : 0, row.id);
+  const pickup = whatsappOrder(row.id);
+  requireInput(updated.changes || pickup?.payment_method === 'pickup', 'O pedido mudou durante o cancelamento.', 409);
+  await confirmWhatsAppOrder(pickup, 'unpaid_pickup');
+  return whatsappOrderView(whatsappOrder(row.id));
+}
+async function confirmWhatsAppOrder(row, receivedAtPickup = false) {
+  if (row.confirmed_at) return;
+  const verified = await verifyWhatsAppPix(row);
+  requireInput(verified.paid_at || (receivedAtPickup && verified.payment_method === 'pickup'),
+    'O pagamento ainda não foi confirmado.', 409);
+  if (whatsappOrder(row.id).confirmed_at) return;
+  const now = Date.now();
+  const paidAt = verified.paid_at ?? (receivedAtPickup === 'unpaid_pickup' ? null : now);
   db.exec('BEGIN IMMEDIATE');
   try {
-    checkAvailability(lines);
-    db.prepare(`INSERT INTO orders (id, customer, items, cents, created_at, dining, source, customer_cpf, customer_phone)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(requestId, name, JSON.stringify(lines), total, Date.now(), dining, manual ? 'manual' : 'kiosk', contact.cpf, contact.phone);
-    if (cash) {
-      const now = Date.now();
-      db.prepare("INSERT INTO attempts (id, order_id, request_id, method, status, next_at, created_at) VALUES (?, ?, ?, 'cash', 'paid', ?, ?)")
-        .run(randomUUID(), requestId, requestId, now, now);
-      db.prepare("UPDATE orders SET preparation='preparing', paid_at=? WHERE id=?").run(now, requestId);
-    } else addAttempt(requestId, requestId, method);
+    db.prepare(`INSERT INTO orders (id, customer, items, cents, preparation, created_at, dining, source, paid_at, preparing_at)
+      VALUES (?, ?, ?, ?, 'preparing', ?, 'takeaway', 'manual', ?, ?)`)
+      .run(row.id, row.customer, row.items, row.cents, row.created_at, paidAt, now);
+    db.prepare(`INSERT INTO attempts (id, order_id, request_id, method, status, next_at, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)`).run(randomUUID(), row.id, row.id,
+      verified.payment_method, paidAt ? 'paid' : 'pay_at_pickup', now, now);
+    db.prepare('UPDATE whatsapp_orders SET confirmed_at=?, paid_at=? WHERE id=?').run(now, paidAt, row.id);
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');
     throw error;
   }
-  logPayment(cash ? 'cash_received' : 'attempt_queued', latest(requestId));
-  schedule();
-  return publicOrder(findOrder(requestId));
 }
 function validateContact(cpf, phone) {
   requireInput(typeof cpf === 'string' && /^[\d.\s-]*$/.test(cpf) && typeof phone === 'string' &&
@@ -322,8 +543,9 @@ function applyProviderOrder(attempt, order) {
       WHERE id=? AND status IN ('pending','canceling','review')`)
       .run(status, status, order.status, Date.now() + 3000, attempt.id);
     if (status === 'paid' && changed.changes) {
-      db.prepare("UPDATE orders SET preparation='preparing', paid_at=? WHERE id=? AND preparation IS NULL")
-        .run(Date.now(), attempt.order_id);
+      const now = Date.now();
+      db.prepare("UPDATE orders SET preparation='preparing', paid_at=?, preparing_at=? WHERE id=? AND preparation IS NULL")
+        .run(now, now, attempt.order_id);
     }
     db.exec('COMMIT');
   } catch (error) {
@@ -468,19 +690,58 @@ createServer(async (req, res) => {
     if (!local && !onLan) return send(res, 403, { error: 'Acesso restrito à rede local.' });
     const apiDocs = path === '/api-docs' || path.startsWith('/api-docs/');
     if (apiDocs) requireInput(local, 'Documentação disponível apenas neste computador.', 403);
-    if (path === '/api/integration/orders') {
+    const menuCategory = /^\/api\/integration\/menus\/(donuts|xis)\.png$/.exec(path)?.[1];
+    const whatsappOrderPath = /^\/api\/integration\/orders\/whatsapp\/([0-9a-f-]{36})(\/pickup)?$/i.exec(path);
+    if (['/api/integration/orders', '/api/integration/orders/quote', '/api/integration/catalog'].includes(path) || menuCategory || whatsappOrderPath) {
       requireInput(local, 'Integração disponível apenas neste computador.', 403);
       requireInput(integrationKeyHash, 'Integração de pedidos indisponível.', 503);
       const authorization = req.headers.authorization ?? '';
       const key = /^Bearer ([a-f0-9]{64})$/i.exec(authorization)?.[1];
       requireInput(key && timingSafeEqual(integrationKeyHash, passwordHash(key)), 'Chave de API inválida.', 401);
+      if (path === '/api/integration/orders/quote') {
+        requireInput(req.method === 'POST', 'Use POST para simular o total.', 405);
+        const { items, fulfillment } = await jsonBody(req);
+        requireInput(['pickup', 'delivery'].includes(fulfillment), 'Informe retirada ou entrega.');
+        const { lines, total } = pricedItems(items);
+        checkAvailability(lines);
+        return send(res, 200, { cents: total + (fulfillment === 'delivery' ? whatsappDeliveryFee : 0),
+          items: lines.map(item => ({ name: item.name, quantity: item.quantity, details: customizationLabel(item) }))
+        });
+      }
+      if (whatsappOrderPath) {
+        const [, id, pickup] = whatsappOrderPath;
+        requireInput(req.method === (pickup ? 'POST' : 'GET'), 'Método não aceito.', 405);
+        const row = whatsappOrder(id);
+        requireInput(row, 'Pedido não encontrado.', 404);
+        return send(res, 200, pickup ? await switchWhatsAppToPickup(row) : whatsappOrderView(await verifyWhatsAppPix(row)));
+      }
+      if (path !== '/api/integration/orders') {
+        if (req.method !== 'GET') {
+          res.setHeader('Allow', 'GET');
+          return send(res, 405, { error: 'Use GET para consultar o cardápio.' });
+        }
+        const archived = archivedCategories();
+        const activeCategories = new Map([...currentCategories()].filter(([id]) => !archived.has(id)));
+        const products = [...currentProducts().values()].filter(product =>
+          activeCategories.has(product.category) && !unavailable(product.id));
+        if (!menuCategory) return send(res, 200, {
+          categories: Object.fromEntries(activeCategories),
+          products: products.map(product => ({
+            ...product, removableIngredients: ingredients(product), choiceGroups: productChoiceGroups(product)
+          }))
+        });
+        return res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store' })
+          .end(await renderWhatsAppMenu(menuCategory, products,
+            id => db.prepare('SELECT bytes FROM product_photos WHERE id=?').get(id)?.bytes));
+      }
       if (req.method !== 'POST') {
         res.setHeader('Allow', 'POST');
         return send(res, 405, { error: 'Use POST para lançar pedidos.' });
       }
       requireInput(req.headers['content-type']?.split(';')[0].trim().toLowerCase() === 'application/json',
         'Envie o pedido como application/json.', 415);
-      return send(res, 200, checkout(await jsonBody(req), true));
+      const body = await jsonBody(req);
+      return send(res, 200, body?.channel === 'whatsapp' ? await registerWhatsAppOrder(body) : checkout(body, true));
     }
     if (path === '/admin/login' && req.method === 'POST') return await login(req, res, ip);
     const session = adminSession(req);
@@ -492,6 +753,118 @@ createServer(async (req, res) => {
     if (path === '/admin/logout' && req.method === 'POST') {
       if (session.valid) adminSessions.delete(session.token);
       return res.writeHead(303, { Location: '/admin', 'Set-Cookie': `${sessionCookie}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0` }).end();
+    }
+    if (path === '/api/admin/whatsapp') {
+      if (req.method === 'POST') {
+        const { action, groupId } = await jsonBody(req);
+        if (action === 'connect') {
+          savePreference('auto_whatsapp', true);
+          whatsapp.start();
+        }
+        else if (action === 'pause') {
+          savePreference('auto_whatsapp', false);
+          savePreference('auto_replies', false);
+          attendant.setActive(false);
+          whatsapp.pause();
+        }
+        else if (action === 'enable') {
+          requireInput(integrationKeyHash, 'Configure ORDER_API_KEY antes de ativar o atendente.', 409);
+          requireInput(whatsappPixConfigured, 'Configure o QR dinâmico antes de ativar o atendente.', 409);
+          requireInput((await whatsapp.status()).status === 'connected', 'Conecte o WhatsApp primeiro.', 409);
+          requireInput((await codexAttendant.status()).connected, 'Conecte o ChatGPT primeiro.', 409);
+          savePreference('auto_replies', true);
+          codexConnected = true;
+          attendant.setActive(true);
+        }
+        else if (action === 'disable') {
+          savePreference('auto_replies', false);
+          attendant.setActive(false);
+        }
+        else if (action === 'group') {
+          requireInput(groupId === null || typeof groupId === 'string', 'Selecione um grupo válido.');
+          requireInput(await whatsapp.chooseGroup(groupId), 'Grupo não encontrado no WhatsApp conectado.', 404);
+        } else throw new HttpError(400, 'Ação inválida.');
+      } else requireInput(req.method === 'GET', 'Método não aceito.', 405);
+      for (const paid of db.prepare('SELECT * FROM whatsapp_orders WHERE paid_at IS NOT NULL AND confirmed_at IS NULL').all()) {
+        await confirmWhatsAppOrder(paid);
+      }
+      const state = await whatsapp.status();
+      return send(res, 200, {
+        ...state, active: attendant.active, pixConfigured: whatsappPixConfigured, testNumber: attendant.testNumber,
+        orders: db.prepare('SELECT * FROM whatsapp_orders WHERE confirmed_at IS NULL ORDER BY created_at').all()
+          .map(row => { const { pixCode, ...order } = whatsappOrderView(row); return order; })
+      });
+    }
+    if (path === '/api/admin/whatsapp/reset-conversation' && req.method === 'POST') {
+      const { phone } = await jsonBody(req);
+      requireInput(typeof phone === 'string' && /^\+?[\d ()-]+$/.test(phone) && phone.length <= 30,
+        'Informe o número com código do país e DDD.');
+      const raw = phone.replace(/\D/g, '').replace(/^00/, '');
+      const digits = !phone.trim().startsWith('+') && [10, 11].includes(raw.length) ? '55' + raw : raw;
+      requireInput(/^[1-9]\d{9,14}$/.test(digits), 'Informe um número com DDD, com ou sem o +55.');
+      const aliases = [digits];
+      const mobile = /^(55\d{2})(9?)([6-9]\d{7})$/.exec(digits);
+      if (mobile) aliases.push(mobile[1] + (mobile[2] ? '' : '9') + mobile[3]);
+      const linked = await Promise.all(aliases.map(alias => whatsapp.linkedChat(alias).catch(() => undefined)));
+      return send(res, 200, await attendant.resetConversation(digits, aliases, linked.filter(Boolean)));
+    }
+    if (path === '/api/admin/whatsapp/codex') {
+      requireInput(local, 'Conecte o ChatGPT no computador do totem.', 403);
+      try {
+        if (req.method === 'GET') {
+          const health = await codexAttendant.status();
+          codexConnected = health.connected;
+          return send(res, 200, health);
+        }
+        if (req.method === 'POST') return send(res, 200, { url: await codexAttendant.login() });
+      } catch (error) {
+        throw new HttpError(503, error.message);
+      }
+      throw new HttpError(405, 'Método não aceito.');
+    }
+    if (path === '/api/admin/whatsapp/groups' && req.method === 'GET') {
+      return send(res, 200, await whatsapp.groups());
+    }
+    const whatsappAction = /^\/api\/admin\/whatsapp\/orders\/([0-9a-f-]{36})\/(verify|confirm|courier|received)$/i.exec(path);
+    if (whatsappAction && req.method === 'POST') {
+      const [, id, action] = whatsappAction;
+      const row = whatsappOrder(id);
+      requireInput(row, 'Pedido não encontrado.', 404);
+      if (action === 'verify') return send(res, 200, { paid: !!(await verifyWhatsAppPix(row)).paid_at });
+      if (action === 'confirm') {
+        requireInput(row.payment_method === 'pickup', 'O Pix entra em preparo automaticamente após a confirmação.', 409);
+        await confirmWhatsAppOrder(row, true);
+        return send(res, 200, { confirmed: true });
+      }
+      if (action === 'received') {
+        requireInput(row.confirmed_at && row.payment_method === 'pickup' && row.fulfillment === 'pickup',
+          'Pedido não está configurado para pagamento na retirada.', 409);
+        if (!row.paid_at) {
+          const now = Date.now();
+          db.exec('BEGIN IMMEDIATE');
+          try {
+            db.prepare("UPDATE attempts SET status='paid' WHERE order_id=? AND status='pay_at_pickup'").run(id);
+            db.prepare('UPDATE orders SET paid_at=? WHERE id=?').run(now, id);
+            db.prepare('UPDATE whatsapp_orders SET paid_at=? WHERE id=?').run(now, id);
+            db.exec('COMMIT');
+          } catch (error) {
+            db.exec('ROLLBACK');
+            throw error;
+          }
+        }
+        return send(res, 200, { received: true });
+      }
+      requireInput(row.confirmed_at && row.fulfillment === 'delivery', 'Pedido de entrega ainda não confirmado.', 409);
+      if (row.courier_sent_at) return send(res, 200, { sent: true });
+      requireInput(!courierSending.has(id), 'Envio em andamento.', 409);
+      courierSending.add(id);
+      try {
+        requireInput(await whatsapp.sendCourier(row), 'Conecte o WhatsApp e selecione um grupo de motoboys.', 409);
+        db.prepare('UPDATE whatsapp_orders SET courier_sent_at=? WHERE id=?').run(Date.now(), id);
+        return send(res, 200, { sent: true });
+      } finally {
+        courierSending.delete(id);
+      }
     }
     const swaggerAsset = Object.hasOwn(swaggerFiles, path);
     if (req.method === 'GET' && (swaggerAsset || Object.hasOwn(files, path))) {
@@ -622,8 +995,10 @@ createServer(async (req, res) => {
         SELECT order_id, item_index FROM prepared_items JOIN orders ON orders.id=prepared_items.order_id
         WHERE orders.preparation IN ('preparing','ready') ORDER BY order_id, item_index
       `).all().map(item => item.order_id + ':' + item.item_index);
-      return send(res, 200, { orders: list.map(publicOrder), paymentQueue: paymentQueue.map(publicOrder), preparedItems,
-        mode, authEnabled: !!adminPassword, adminLanUrl: adminLanUrl(req.socket) });
+      const deliveries = new Map(db.prepare("SELECT id, address, courier_sent_at FROM whatsapp_orders WHERE fulfillment='delivery' AND confirmed_at IS NOT NULL")
+        .all().map(row => [row.id, { address: row.address, sent: !!row.courier_sent_at }]));
+      return send(res, 200, { orders: list.map(row => ({ ...publicOrder(row), delivery: deliveries.get(row.id) })), paymentQueue: paymentQueue.map(publicOrder), preparedItems,
+        mode, attendantHealth: attendantHealth(), authEnabled: !!adminPassword, adminLanUrl: adminLanUrl(req.socket) });
     }
     const preparationItem = path.match(/^\/api\/admin\/orders\/([0-9a-f-]{36})\/items\/(\d+)$/i);
     if (req.method === 'POST' && preparationItem) {
@@ -741,4 +1116,9 @@ createServer(async (req, res) => {
 }).listen(Number(process.env.PORT || 3000), bindHost, () => {
   console.log('Totem Fof Donuts disponível em http://localhost:' + (process.env.PORT || 3000) + ' (' + mode + ')');
   schedule();
+  if (readPreference('auto_whatsapp') !== '0' && whatsapp.hasSavedSession) {
+    try { whatsapp.start(); } catch { /* WhatsApp reports its startup failure in the panel. */ }
+  }
+  void restoreAttendant();
+  setInterval(restoreAttendant, 5000).unref();
 });
