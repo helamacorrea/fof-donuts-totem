@@ -139,7 +139,7 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS unavailable_products (id TEXT PRIMARY KEY);
   CREATE TABLE IF NOT EXISTS whatsapp_orders (
     id TEXT PRIMARY KEY, customer TEXT NOT NULL, items TEXT NOT NULL, cents INTEGER NOT NULL,
-    fulfillment TEXT NOT NULL, address TEXT, email TEXT, created_at INTEGER NOT NULL,
+    fulfillment TEXT NOT NULL, address TEXT, created_at INTEGER NOT NULL,
     payment_method TEXT NOT NULL DEFAULT 'pickup',
     provider_id TEXT UNIQUE, pix_code TEXT, paid_at INTEGER, confirmed_at INTEGER, courier_sent_at INTEGER
   );
@@ -153,10 +153,16 @@ db.exec(`
   );
 `);
 if (!db.prepare('PRAGMA table_info(whatsapp_orders)').all().some(column => column.name === 'payment_method')) {
-  db.exec(`BEGIN IMMEDIATE;
-    ALTER TABLE whatsapp_orders ADD COLUMN payment_method TEXT NOT NULL DEFAULT 'pickup';
-    UPDATE whatsapp_orders SET payment_method='pix' WHERE email IS NOT NULL;
-    COMMIT;`);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.exec(`ALTER TABLE whatsapp_orders ADD COLUMN payment_method TEXT NOT NULL DEFAULT 'pickup';
+      UPDATE whatsapp_orders SET payment_method='pix'
+      WHERE fulfillment='delivery' OR pix_code IS NOT NULL OR provider_id IS NOT NULL;`);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
 }
 const codexAttendant = createAttendantCodex();
 if (!db.prepare('PRAGMA table_info(whatsapp_orders)').all().some(column => column.name === 'replaced_by')) {
@@ -442,7 +448,6 @@ async function registerWhatsAppOrder(body) {
   requireInput(!row.canceled_at, 'O pedido foi cancelado.', 409);
   if (row.payment_method === 'pix' && !row.provider_id) {
     requireInput(whatsappPixConfigured, 'Configure a credencial e o caixa do QR dinâmico do WhatsApp.', 503);
-    requireInput(!row.email, 'Este pedido antigo precisa ser conferido pela loja antes de emitir outro Pix.', 503);
     const amount = (row.cents / 100).toFixed(2);
     const providerOrder = await onlinePix('', {
       method: 'POST', headers: { 'X-Idempotency-Key': row.id },
@@ -519,7 +524,7 @@ async function switchWhatsAppToPickup(row) {
     method: 'POST', headers: { 'X-Idempotency-Key': 'pickup-' + row.id }
   });
   requireInput(result.id === row.provider_id && result.status === 'canceled', 'O cancelamento do Pix ainda não foi confirmado.', 409);
-  const updated = db.prepare(`UPDATE whatsapp_orders SET payment_method='pickup', email=NULL, pix_code=NULL,
+  const updated = db.prepare(`UPDATE whatsapp_orders SET payment_method='pickup', pix_code=NULL,
     fulfillment='pickup', address=NULL, cents=cents-? WHERE id=? AND payment_method='pix' AND paid_at IS NULL AND confirmed_at IS NULL`)
     .run(row.fulfillment === 'delivery' ? whatsappDeliveryFee : 0, row.id);
   const pickup = whatsappOrder(row.id);
