@@ -175,6 +175,16 @@ function addMissingColumns(table, definitions) {
 
 db.exec('BEGIN IMMEDIATE');
 try {
+  const whatsappColumns = db.prepare('PRAGMA table_info(whatsapp_orders)').all();
+  if (!whatsappColumns.some(column => column.name === 'id')) {
+    const legacyId = whatsappColumns.find(column => column.name === 'order_id');
+    if (!legacyId || (legacyId.pk && legacyId.type.toUpperCase() === 'INTEGER')) {
+      throw new Error('Identificador incompatível na tabela whatsapp_orders. Colunas encontradas: ' +
+        whatsappColumns.map(column => column.name).join(', '));
+    }
+    db.exec(`ALTER TABLE whatsapp_orders RENAME COLUMN order_id TO id;
+      CREATE UNIQUE INDEX IF NOT EXISTS whatsapp_orders_legacy_id ON whatsapp_orders(id)`);
+  }
   const previous = addMissingColumns('whatsapp_orders', {
     fulfillment: "TEXT NOT NULL DEFAULT 'pickup'", address: 'TEXT', created_at: 'INTEGER NOT NULL DEFAULT 0',
     provider_id: 'TEXT', pix_code: 'TEXT', paid_at: 'INTEGER', confirmed_at: 'INTEGER',
