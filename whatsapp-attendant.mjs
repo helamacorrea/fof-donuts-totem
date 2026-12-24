@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { donutPrices, legacySelections, productChoiceGroups } from './public/catalog.mjs';
 
 const instruction = `Classifique a mensagem de um cliente da FOF Donuts. Use exclusivamente o catálogo recebido.
+Na primeira resposta, evite iniciar com Oi ou Olá, pois o sistema já apresenta o assistente.
+Na etapa address, use continue e devolva address com o endereço consolidado a partir da conversa e de currentAddress. Aceite nomes de rua informais, sem prefixo "Rua". Rua e número bastam. Inclua bairro e complemento se informados. Se o cliente disser que não há complemento, preserve o endereço anterior. Nunca invente dados. Se faltar rua ou número, pergunte apenas o que falta.
 Responda só JSON {"action":"answer","menus":[],"items":[],"edits":[],"message":"","replyStyle":"standard"}. menus aceita donuts e xis, ambos se pedir cardápio geral.
 Escolha replyStyle=standard se a resposta pronta for suficiente. Escolha replyStyle=custom quando uma resposta adaptada ajudar a esclarecer a intenção, responder uma pergunta junto da ação ou retomar o contexto. O resumo final, as mensagens de Pix e os cardápios são sempre padronizados.
 Use action=answer para perguntas, consultas, cardápios ou esclarecimentos sem alteração. Perguntas sobre existência de itens nunca adicionam nada por si só.
@@ -88,8 +90,7 @@ export function createAttendant({ db, codex, localApi }) {
     if (phone) db.prepare('INSERT OR REPLACE INTO attendant_chat_phones VALUES (?, ?)').run(chat, phone);
     const previous = read.get(chat);
     const state = previous ? JSON.parse(previous.state) : { phase: 'items', items: [] };
-    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
-    state.history = (state.history ?? []).filter(message => message.at >= cutoff).slice(-12);
+    state.history ??= [];
     const recent = state.history.map(({ role, text }) => ({ role, text }));
     let committed = false;
     const store = () => {
@@ -103,7 +104,7 @@ export function createAttendant({ db, codex, localApi }) {
     };
     const remember = (role, value) => {
       const text = /^000201[\s\S]*br\.gov\.bcb\.pix/i.test(value) ? '[Código Pix enviado]' : value.slice(0, 2000);
-      state.history = [...state.history, { role, text, at: Date.now() }].slice(-12);
+      state.history.push({ role, text, at: Date.now() });
       store();
     };
     const send = async message => {
@@ -164,7 +165,8 @@ export function createAttendant({ db, codex, localApi }) {
       }
     };
     const kitchenReceipt = 'Enviei sua solicitação para a cozinha. O pedido segue como está até a aprovação.';
-    const answer = typeof result.message === 'string' && result.message.trim();
+    const answer = typeof result.message === 'string' && (previous
+      ? result.message.trim() : result.message.trim().replace(/^(?:oi|olá)[!,.\s]+/i, ''));
     const standardReply = (wording, introduce = true) =>
       (introduce && !previous ? 'Olá! Sou o assistente virtual da FOF Donuts. 🍩 ' : '') + wording;
     const reply = async (wording, { fixed = false, introduce = true } = {}) => {
@@ -326,13 +328,16 @@ export function createAttendant({ db, codex, localApi }) {
     if (updatedItems) {
       if (order) state.replaces = order.id;
       if (state.fulfillment && state.paymentMethod && (state.fulfillment !== 'delivery' || state.address)) return review(updatedItems);
-      await execute('/orders/quote', { items: updatedItems, fulfillment: state.fulfillment ?? 'pickup' });
+      const quote = await execute('/orders/quote', { items: updatedItems, fulfillment: state.fulfillment ?? 'pickup' });
+      const cart = quote.items.map(item => item.quantity + '× ' + item.name +
+        (item.details ? ' (' + item.details + ')' : '')).join(', ');
       state.items = updatedItems;
       state.phase = !state.fulfillment ? 'fulfillment' : state.fulfillment === 'delivery' ? 'address' : 'payment';
       store();
       if (state.phase === 'address') return reply('Qual o endereço em Farroupilha? Informe rua, número, bairro e complemento, se houver.');
       if (state.phase === 'payment') return reply('Quer pagar por Pix agora ou na retirada?');
-      return reply('É para retirada ou tele-entrega? A entrega em Farroupilha custa R$ 10,00.');
+      return reply((cart ? 'Seu pedido ficou com ' + cart + '. ' : '') +
+        'É para retirada ou tele-entrega? A entrega em Farroupilha custa R$ 10,00.');
     }
     if (state.phase === 'confirm' && action === 'confirm') {
       if (!canConfirm) {
@@ -380,11 +385,15 @@ export function createAttendant({ db, codex, localApi }) {
       return reply('Quer pagar por Pix agora ou na retirada?', { introduce: false });
     }
     if (state.phase === 'address') {
-      if (!/\d/.test(text) || text.length < 10 || text.length > 215) return reply('Informe rua, número e bairro em Farroupilha.', { introduce: false });
-      if (/\b(bento goncalves|caxias do sul|garibaldi|flores da cunha)\b/.test(normalized) && !/farroupilha/.test(normalized)) {
+      const address = typeof result.address === 'string' ? result.address.trim() : text.trim();
+      if (!/\p{L}/u.test(address) || !/\d/.test(address)) {
+        return reply(answer || 'Qual é a rua e o número da entrega?', { introduce: false });
+      }
+      const addressNormalized = normalize(address);
+      if (/\b(bento goncalves|caxias do sul|garibaldi|flores da cunha)\b/.test(addressNormalized) && !/farroupilha/.test(addressNormalized)) {
         return reply('A tele-entrega de R$ 10,00 é só em Farroupilha. Você tem um endereço na cidade?', { introduce: false });
       }
-      state.address = /farroupilha/i.test(text) ? text : text + ', Farroupilha';
+      state.address = (/farroupilha/i.test(address) ? address : address + ', Farroupilha').slice(0, 240);
       state.paymentMethod = 'pix';
     }
     if (state.phase === 'payment') {

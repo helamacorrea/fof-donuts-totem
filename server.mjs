@@ -186,6 +186,7 @@ try {
       CREATE UNIQUE INDEX IF NOT EXISTS whatsapp_orders_legacy_id ON whatsapp_orders(id)`);
   }
   const previous = addMissingColumns('whatsapp_orders', {
+    customer: "TEXT NOT NULL DEFAULT 'Cliente'", items: "TEXT NOT NULL DEFAULT '[]'", cents: 'INTEGER NOT NULL DEFAULT 0',
     fulfillment: "TEXT NOT NULL DEFAULT 'pickup'", address: 'TEXT', created_at: 'INTEGER NOT NULL DEFAULT 0',
     provider_id: 'TEXT', pix_code: 'TEXT', paid_at: 'INTEGER', confirmed_at: 'INTEGER',
     courier_sent_at: 'INTEGER', replaced_by: 'TEXT', canceled_at: 'INTEGER',
