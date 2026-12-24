@@ -1,6 +1,7 @@
 import { appendFileSync } from 'node:fs';
 import makeWASocket, { Browsers, BufferJSON, DEFAULT_CONNECTION_CONFIG, DisconnectReason, initAuthCreds, proto } from '@whiskeysockets/baileys';
 import QRCode from 'qrcode';
+import { createResponseTiming } from './whatsapp-response-timing.mjs';
 
 function logConnection(event, fields) {
   const line = JSON.stringify({ timestamp: new Date().toISOString(), event, ...fields });
@@ -11,7 +12,9 @@ function logConnection(event, fields) {
   }
 }
 
-export function createWhatsAppConnection(db, onMessage, { makeSocket = makeWASocket, log = logConnection } = {}) {
+export function createWhatsAppConnection(db, onMessage, {
+  makeSocket = makeWASocket, log = logConnection, isActive = () => true
+} = {}) {
   db.exec("CREATE TABLE IF NOT EXISTS whatsapp_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
   const find = db.prepare('SELECT value FROM whatsapp_state WHERE key = ?');
   const write = db.prepare('INSERT OR REPLACE INTO whatsapp_state VALUES (?, ?)');
@@ -28,6 +31,19 @@ export function createWhatsAppConnection(db, onMessage, { makeSocket = makeWASoc
   let reconnects = 0;
   let connectionMessage = '';
   let group = get('courierGroup') ?? null;
+  let responseMode = get('responseMode') ?? 'immediate';
+  const timing = createResponseTiming({
+    mode: () => responseMode,
+    available: current => socket === current && status === 'connected' && isActive(),
+    lastInbound(chat, now) {
+      const key = 'lastInbound:' + chat;
+      const previous = get(key);
+      set(key, now);
+      return previous;
+    },
+    onMessage,
+    log
+  });
 
   function start() {
     if (socket) return;
@@ -84,14 +100,10 @@ export function createWhatsAppConnection(db, onMessage, { makeSocket = makeWASoc
         const text = (message.message?.conversation ?? message.message?.extendedTextMessage?.text)?.trim();
         if (message.key.fromMe || !id || !chat || !/@(?:s\.whatsapp\.net|lid)$/.test(chat) ||
           !text || Date.now() / 1000 - Number(message.messageTimestamp) > 120) continue;
-        const send = payload => {
-          if (socket !== current || status !== 'connected') throw new Error('WhatsApp desconectado.');
-          return current.sendMessage(chat, payload);
-        };
-        onMessage({
+        timing.receive(current, {
           phone: [chat, message.key.remoteJidAlt].find(jid => jid?.endsWith('@s.whatsapp.net'))?.split('@')[0],
-          chat, id, name: (message.pushName || 'Cliente').slice(0, 60),
-          text: text.slice(0, 2000), send: text => send({ text }), image: (image, caption) => send({ image, caption })
+          chat, id, key: message.key, name: (message.pushName || 'Cliente').slice(0, 60),
+          text: text.slice(0, 2000)
         });
       }
     });
@@ -123,6 +135,7 @@ export function createWhatsAppConnection(db, onMessage, { makeSocket = makeWASoc
       const code = update.lastDisconnect?.error?.output?.statusCode;
       const paired = !!creds.me;
       log('disconnected', { code: Number.isInteger(code) ? code : null, paired, registered: !!creds.registered });
+      timing.cancel();
       socket = undefined;
       qr = null;
       status = 'disconnected';
@@ -172,6 +185,7 @@ export function createWhatsAppConnection(db, onMessage, { makeSocket = makeWASoc
     },
     pause() {
       clearTimeout(reconnect);
+      timing.cancel();
       const current = socket;
       socket = undefined;
       qr = null;
@@ -180,10 +194,24 @@ export function createWhatsAppConnection(db, onMessage, { makeSocket = makeWASoc
       log('paused', {});
       current?.end();
     },
+    cancelResponses: () => timing.cancel(),
+    resetResponseTiming(chats) {
+      timing.cancel(chats);
+      for (const chat of chats) set('lastInbound:' + chat, null);
+    },
+    setResponseMode(mode) {
+      set('responseMode', mode);
+      responseMode = mode;
+    },
     async status() {
-      return { status, connectionMessage, qr: qr ? await QRCode.toDataURL(qr, { margin: 2, width: 300 }) : null, group };
+      return { status, connectionMessage, qr: qr ? await QRCode.toDataURL(qr, { margin: 2, width: 300 }) : null, group, responseMode };
     },
     groups,
+    async sendCustomer(chat, text) {
+      if (status !== 'connected' || !/^\d+@(?:s\.whatsapp\.net|lid)$/.test(chat)) return false;
+      await socket.sendMessage(chat, { text });
+      return true;
+    },
     async sendCourier(order) {
       if (status !== 'connected' || !group) return false;
       await socket.sendMessage(group.id, {

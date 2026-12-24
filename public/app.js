@@ -247,7 +247,7 @@ function chooseProduct(id) {
       <div class="sheet-ingredients">${removable.map(name => `<label><input type="checkbox" name="keep" value="${escapeHtml(name)}" checked> ${escapeHtml(name)}</label>`).join('')}</div></fieldset>` : ''}
     ${extra ? `<fieldset><legend>Adicional</legend><div class="sheet-choices">
       <label><input type="checkbox" name="extra" value="${extra.id}">
-      <span>${extra.id === 'nutella' ? 'Recheio de Nutella' : escapeHtml(extra.name)} <strong>+ ${money(extra.cents)}</strong></span></label>
+      <span>${extra.id === 'nutella' ? 'Trocar recheio por Nutella' : escapeHtml(extra.name)} <strong>+ ${money(extra.cents)}</strong></span></label>
     </div></fieldset>` : ''}
     ${extra && extra.id !== 'nutella' ? choiceFields(extra, 'extra-' + extra.id, true) : ''}
     </div><div class="product-sheet-footer"><button class="primary">Adicionar ao pedido</button></div></form>`;
@@ -617,6 +617,19 @@ function renderWhatsAppPanel() {
       </label><button class="secondary">Apagar histórico da conversa</button></form>
     </article>
     <article class="panel">
+      <h2>Tempo de resposta</h2>
+      <form id="attendant-response-mode">
+        <label>Modo de atendimento
+          <select name="responseMode">
+            <option value="immediate" ${state.responseMode === 'humanized' ? '' : 'selected'}>Imediato</option>
+            <option value="humanized" ${state.responseMode === 'humanized' ? 'selected' : ''}>Humanizado</option>
+          </select>
+        </label>
+        <p>Os dois modos mostram “digitando” no WhatsApp.</p>
+        <button class="secondary">Salvar modo</button>
+      </form>
+    </article>
+    <article class="panel">
       <h2>Pedidos aguardando pagamento</h2>
       ${state.orders.length ? state.orders.map(order => `<article class="whatsapp-pending-order">
         <strong>${escapeHtml(order.customer)} · ${money(order.cents)}</strong>
@@ -636,7 +649,29 @@ async function refreshWhatsAppPanel() {
   const next = await api('/api/admin/whatsapp');
   if (adminTab !== 'assistant' || JSON.stringify(whatsappPanel) === JSON.stringify(next)) return;
   whatsappPanel = next;
-  if (!app.querySelector('#courier-group :focus, #attendant-test :focus')) showAdmin();
+  if (!app.querySelector('#courier-group :focus, #attendant-test :focus, #attendant-response-mode :focus')) showAdmin();
+}
+
+function renderKitchenRequest(order) {
+  const request = order.customerRequest;
+  if (!request || adminTab !== 'preparing') return '';
+  const title = request.kind === 'cancel' ? 'Cancelamento solicitado'
+    : request.kind === 'pickup' ? 'Troca para retirada solicitada' : 'Alteração solicitada';
+  return `<div class="customer-order-note">
+    <strong>${title}</strong>
+    <div>${escapeHtml(request.message)}</div>
+    ${request.items ? `<div>${request.items.map(item => escapeHtml(
+      item.quantity + '× ' + item.name + (item.details ? ' (' + item.details + ')' : '')
+    )).join('<br>')}</div>` : ''}
+    ${request.address ? `<div>${escapeHtml(request.address)}</div>` : ''}
+    ${request.cents !== undefined ? `<div>Total ${money(request.cents)}</div>` : ''}
+    <div class="kitchen-request-actions">
+      <button class="secondary" data-whatsapp-order="${order.id}" data-whatsapp-order-action="decide"
+        data-request-id="${request.id}" data-approve="false">Recusar</button>
+      <button class="primary" data-whatsapp-order="${order.id}" data-whatsapp-order-action="decide"
+        data-request-id="${request.id}" data-approve="true">Aprovar</button>
+    </div>
+  </div>`;
 }
 
 function showAdmin() {
@@ -687,6 +722,8 @@ function showAdmin() {
         ${order.preparingAt && (adminTab === 'preparing' || order.deliveredAt) ? `<time class="queue-clock" data-preparing-at="${order.preparingAt}"
           data-delivered-at="${order.deliveredAt ?? ''}" aria-label="Tempo de preparo"></time>` : ''}</div>
         <ul>${order.items.map((item, index) => queueItem(order, item, index)).join('')}</ul>
+        ${order.customerNote ? `<p class="customer-order-note"><strong>Solicitação do cliente:</strong> ${escapeHtml(order.customerNote)}</p>` : ''}
+        ${renderKitchenRequest(order)}
         <div class="queue-footer">
           ${order.delivery ? '🏍️ Tele-entrega' : diningBadge(order.dining)}
           ${adminTab === 'preparing' && order.delivery ? `<button class="secondary" data-whatsapp-order="${order.id}"
@@ -906,6 +943,18 @@ app.addEventListener('submit', event => {
     });
     return;
   }
+  if (form.id === 'attendant-response-mode') {
+    runAction(event.submitter, async () => {
+      const responseMode = form.elements.responseMode.value;
+      const state = await api('/api/admin/whatsapp', { action: 'response-mode', responseMode });
+      if (adminTab === 'assistant') {
+        whatsappPanel = state;
+        showAdmin();
+      }
+      message('Modo de resposta salvo.');
+    });
+    return;
+  }
   if (form.id === 'create-category') {
     const name = new FormData(form).get('name');
     return changeCategory(event.submitter, () => api('/api/admin/categories', { name }));
@@ -1046,8 +1095,11 @@ app.addEventListener('click', async event => {
   if (button.dataset.whatsappOrder) {
     return runAction(button, async () => {
       const action = button.dataset.whatsappOrderAction;
-      const result = await api('/api/admin/whatsapp/orders/' + button.dataset.whatsappOrder + '/' + action, {});
-      if (action === 'courier' || action === 'received') await refreshAdmin();
+      const body = action === 'decide' ? {
+        requestId: button.dataset.requestId, approve: button.dataset.approve === 'true'
+      } : {};
+      const result = await api('/api/admin/whatsapp/orders/' + button.dataset.whatsappOrder + '/' + action, body);
+      if (['courier', 'received', 'decide'].includes(action)) await refreshAdmin();
       else await refreshWhatsAppPanel();
       if (action === 'verify' && !result.paid) message('Pix ainda não confirmado.');
     });
@@ -1316,7 +1368,7 @@ if (admin) {
   document.body.classList.add('store-admin');
   setInterval(updateClocks, 1000);
   setInterval(() => {
-    if (adminTab === 'assistant' && !inFlight && !app.querySelector('#courier-group :focus, #attendant-test :focus')) {
+    if (adminTab === 'assistant' && !inFlight && !app.querySelector('#courier-group :focus, #attendant-test :focus, #attendant-response-mode :focus')) {
       refreshWhatsAppPanel().catch(() => {});
     }
   }, 3000);

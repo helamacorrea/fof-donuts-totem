@@ -41,7 +41,7 @@ export const products = [
   donut('donut-do-amor', 'Donut do Amor', 'casquinha crocante', 'morango e leite condensado'),
   donut('banoffe', 'Banoffe', 'chocolate branco e suspiro', 'caramelo e banana'),
   donut('maracuja', 'Maracujá', 'chocolate branco e maracujá', 'maracujá'),
-  ['nutella', 'Adicional de Nutella', 400, 'donuts', 'Adicione até uma porção por donut.', 'spread'],
+  ['nutella', 'Adicional de Nutella', 400, 'donuts', 'Troque o recheio original do donut por recheio de Nutella.', 'spread'],
   ['fritas-adicional', 'Fritas adicionais', 599, 'fries', 'Adicional ao xis ou hambúrguer.', 'fries'],
   ['fritas-300g', 'Batatas fritas 300 g', 1999, 'fries', 'Porção de 300 g.', 'fries'],
   ['refri-lata', 'Refrigerante lata', 600, 'drinks', '', 'cola-can'],

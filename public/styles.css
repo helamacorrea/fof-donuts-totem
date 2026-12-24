@@ -555,6 +555,8 @@ input[type="password"] { width: 100%; min-height: 46px; border: 1px solid var(--
   font-weight: 800;
 }
 .store-admin .queue-footer { flex-wrap: wrap; }
+.customer-order-note { margin: 4px 0; color: #7b1930; font-size: .82rem; overflow-wrap: anywhere; }
+.kitchen-request-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .store-admin .queue-footer .payment-pending-badge {
   flex: 0 1 auto;
   max-width: 86px;

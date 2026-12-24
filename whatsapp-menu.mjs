@@ -49,7 +49,7 @@ export async function renderWhatsAppMenu(category, products, getPhoto) {
     ? [
         items.some(product => product.cents === donutPrices[1]) &&
           'Combos de sabores de R$ 16,99  ·  2 por R$ 29,99  ·  3 por R$ 44,99  ·  4 por R$ 59,99',
-        products.some(product => product.id === 'nutella') && 'Recheio de Nutella  + R$ 4,00'
+        products.some(product => product.id === 'nutella') && 'Troque o recheio por Nutella  + R$ 4,00'
       ].filter(Boolean)
     : [];
   const sheet = await readFile(publicFile(donuts ? 'donut-menu.jpg' : 'sandwiches.jpg'));

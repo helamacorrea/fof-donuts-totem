@@ -159,6 +159,29 @@ if (!db.prepare('PRAGMA table_info(whatsapp_orders)').all().some(column => colum
     COMMIT;`);
 }
 const codexAttendant = createAttendantCodex();
+if (!db.prepare('PRAGMA table_info(whatsapp_orders)').all().some(column => column.name === 'replaced_by')) {
+  db.exec('ALTER TABLE whatsapp_orders ADD COLUMN replaced_by TEXT');
+}
+if (!db.prepare('PRAGMA table_info(whatsapp_orders)').all().some(column => column.name === 'canceled_at')) {
+  db.exec('ALTER TABLE whatsapp_orders ADD COLUMN canceled_at INTEGER');
+}
+db.exec(`CREATE TABLE IF NOT EXISTS whatsapp_order_notes (
+  order_id TEXT PRIMARY KEY, note TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS whatsapp_order_requests (
+  id TEXT PRIMARY KEY, order_id TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, message TEXT NOT NULL,
+  changes TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS whatsapp_order_request_decisions (
+  request_id TEXT PRIMARY KEY, order_id TEXT NOT NULL, kind TEXT NOT NULL, message TEXT NOT NULL,
+  approved INTEGER NOT NULL, decided_at INTEGER NOT NULL, chat TEXT, notified_at INTEGER
+)`);
+if (!db.prepare('PRAGMA table_info(whatsapp_order_requests)').all().some(column => column.name === 'chat')) {
+  db.exec('ALTER TABLE whatsapp_order_requests ADD COLUMN chat TEXT');
+}
+if (!db.prepare('PRAGMA table_info(whatsapp_order_request_decisions)').all().some(column => column.name === 'approval_notice')) {
+  db.exec('ALTER TABLE whatsapp_order_request_decisions ADD COLUMN approval_notice TEXT');
+}
 const attendant = createAttendant({ db, codex: codexAttendant, async localApi(path, body) {
   const response = await fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/api/integration' + path, {
     method: body ? 'POST' : 'GET', signal: AbortSignal.timeout(12000),
@@ -170,7 +193,9 @@ const attendant = createAttendant({ db, codex: codexAttendant, async localApi(pa
   }
   return path.endsWith('.png') ? Buffer.from(await response.arrayBuffer()) : response.json();
 } });
-const whatsapp = createWhatsAppConnection(db, message => attendant.reply(message));
+const whatsapp = createWhatsAppConnection(db, message => attendant.reply(message), {
+  isActive: () => attendant.active
+});
 const readPreference = key => db.prepare('SELECT value FROM attendant_settings WHERE key=?').get(key)?.value;
 const savePreference = (key, on) => db.prepare('INSERT OR REPLACE INTO attendant_settings VALUES (?, ?)').run(key, on ? '1' : '0');
 let codexConnected = false;
@@ -352,6 +377,17 @@ const whatsappQrPos = production ? process.env.MP_WHATSAPP_QR_POS_ID
   : mode === 'sandbox' ? process.env.MP_WHATSAPP_QR_TEST_POS_ID : null;
 const whatsappPixConfigured = !!(whatsappPixToken && whatsappQrPos);
 const courierSending = new Set();
+const whatsappOrderMutations = new Set();
+
+async function mutateWhatsAppOrder(id, operation) {
+  requireInput(!whatsappOrderMutations.has(id), 'Há uma alteração em andamento nesse pedido. Tente novamente.', 409);
+  whatsappOrderMutations.add(id);
+  try {
+    return await operation();
+  } finally {
+    whatsappOrderMutations.delete(id);
+  }
+}
 
 async function onlinePix(path, options = {}) {
   requireInput(whatsappPixToken, 'Configure a credencial do Pix do WhatsApp.', 503);
@@ -368,11 +404,17 @@ async function onlinePix(path, options = {}) {
   return response.json();
 }
 function whatsappOrderView(row) {
+  const pending = db.prepare('SELECT kind, message FROM whatsapp_order_requests WHERE order_id=?').get(row.id);
+  const decision = pending ?? db.prepare(`SELECT kind, message, approved FROM whatsapp_order_request_decisions
+    WHERE order_id=? ORDER BY decided_at DESC, rowid DESC LIMIT 1`).get(row.id);
   return {
     id: row.id, customer: row.customer, items: JSON.parse(row.items), cents: row.cents,
     fulfillment: row.fulfillment, address: row.address, paid: !!row.paid_at,
     paymentMethod: row.payment_method, confirmed: !!row.confirmed_at, pixCode: row.pix_code,
-    pixExpired: row.pixExpired === true
+    canceled: !!row.canceled_at,
+    customerRequest: decision && { kind: decision.kind, message: decision.message,
+      status: pending ? 'pending' : decision.approved ? 'approved' : 'declined' },
+    pixExpired: row.pixExpired === true, deliveryFee: row.fulfillment === 'delivery' ? whatsappDeliveryFee : 0
   };
 }
 async function registerWhatsAppOrder(body) {
@@ -397,6 +439,7 @@ async function registerWhatsAppOrder(body) {
       fulfillment === 'delivery' ? address.trim() : null, paymentMethod, Date.now());
     row = whatsappOrder(requestId);
   }
+  requireInput(!row.canceled_at, 'O pedido foi cancelado.', 409);
   if (row.payment_method === 'pix' && !row.provider_id) {
     requireInput(whatsappPixConfigured, 'Configure a credencial e o caixa do QR dinâmico do WhatsApp.', 503);
     requireInput(!row.email, 'Este pedido antigo precisa ser conferido pela loja antes de emitir outro Pix.', 503);
@@ -421,17 +464,20 @@ async function registerWhatsAppOrder(body) {
   return whatsappOrderView(whatsappOrder(row.id));
 }
 async function verifyWhatsAppPix(row) {
-  if (row.payment_method !== 'pix' || !row.provider_id || row.paid_at) return row;
+  if (row.payment_method !== 'pix' || !row.provider_id || row.paid_at || row.replaced_by || row.canceled_at) return row;
   const order = await onlinePix('/' + encodeURIComponent(row.provider_id));
-  if (order.id === row.provider_id && order.external_reference === row.id && order.status === 'expired') {
-    return { ...row, pixExpired: true };
+  if (order.id === row.provider_id && order.external_reference === row.id && ['expired', 'canceled'].includes(order.status)) {
+    return { ...row, pixExpired: true, pixCanceled: order.status === 'canceled' };
   }
   const payment = order.transactions?.payments?.[0];
   if (order.id === row.provider_id && order.external_reference === row.id && order.status === 'processed' &&
       payment?.status === 'processed' && payment.status_detail === 'accredited' &&
       payment.payment_method?.id === 'pix' && Number(payment.amount) === row.cents / 100 &&
       Number(payment.paid_amount ?? payment.amount) === row.cents / 100) {
-    db.prepare('UPDATE whatsapp_orders SET paid_at=? WHERE id=? AND paid_at IS NULL').run(Date.now(), row.id);
+    const recorded = db.prepare(`UPDATE whatsapp_orders SET paid_at=?
+      WHERE id=? AND payment_method='pix' AND paid_at IS NULL AND canceled_at IS NULL AND replaced_by IS NULL`)
+      .run(Date.now(), row.id);
+    if (!recorded.changes) return whatsappOrder(row.id);
     const paid = whatsappOrder(row.id);
     await confirmWhatsAppOrder(paid);
     return whatsappOrder(row.id);
@@ -445,7 +491,7 @@ setInterval(async () => {
   checkingWhatsAppPix = true;
   try {
     const pending = db.prepare(`SELECT rowid, * FROM whatsapp_orders
-      WHERE rowid > ? AND payment_method='pix' AND provider_id IS NOT NULL AND confirmed_at IS NULL
+      WHERE rowid > ? AND payment_method='pix' AND provider_id IS NOT NULL AND confirmed_at IS NULL AND replaced_by IS NULL AND canceled_at IS NULL
         AND (paid_at IS NOT NULL OR created_at >= ?)
       ORDER BY rowid LIMIT 5`).all(lastWhatsAppPixRow, Date.now() - 35 * 60_000);
     if (!pending.length) lastWhatsAppPixRow = 0;
@@ -461,6 +507,7 @@ setInterval(async () => {
   }
 }, 30000).unref();
 async function switchWhatsAppToPickup(row) {
+  requireInput(!row.replaced_by && !row.canceled_at, 'O pedido já foi substituído ou cancelado.', 409);
   if (row.payment_method === 'pickup') {
     await confirmWhatsAppOrder(row, 'unpaid_pickup');
     return whatsappOrderView(whatsappOrder(row.id));
@@ -480,7 +527,40 @@ async function switchWhatsAppToPickup(row) {
   await confirmWhatsAppOrder(pickup, 'unpaid_pickup');
   return whatsappOrderView(whatsappOrder(row.id));
 }
+async function replaceWhatsAppPix(row, body) {
+  requireInput(uuid(body.requestId) && body.requestId !== row.id && row.provider_id &&
+    row.payment_method === 'pix' && body.paymentMethod === 'pix' && body.fulfillment === row.fulfillment &&
+    typeof body.customer === 'string' && body.customer.trim().length > 0 && body.customer.trim().length <= 60,
+    'Confira a alteração do pedido.');
+  requireInput(whatsappPixConfigured, 'Pix indisponível.', 503);
+  requireInput(body.fulfillment !== 'delivery' || (typeof body.address === 'string' &&
+    body.address.trim().length <= 240 && /farroupilha/i.test(body.address)), 'Informe o endereço completo.');
+  if (row.replaced_by === body.requestId) return registerWhatsAppOrder(body);
+  requireInput(!row.replaced_by && !row.confirmed_at && !row.paid_at && !row.canceled_at, 'O pedido não pode mais ser alterado.', 409);
+  const { lines, total } = pricedItems(body.items);
+  checkAvailability(lines);
+  requireInput(body.expectedCents === total + (row.fulfillment === 'delivery' ? whatsappDeliveryFee : 0),
+    'O total mudou. Revise o pedido.', 409);
+  const checked = await verifyWhatsAppPix(row);
+  requireInput(!checked.paid_at && !checked.pixExpired, 'O Pix já foi pago ou expirou.', 409);
+  if (body.expectedCents === row.cents) {
+    const changed = db.prepare(`UPDATE whatsapp_orders SET items=?, address=?
+      WHERE id=? AND replaced_by IS NULL AND paid_at IS NULL AND confirmed_at IS NULL`)
+      .run(JSON.stringify(lines), body.fulfillment === 'delivery' ? body.address.trim() : null, row.id);
+    requireInput(changed.changes, 'O pedido mudou durante a alteração.', 409);
+    return whatsappOrderView(whatsappOrder(row.id));
+  }
+  const canceled = await onlinePix('/' + encodeURIComponent(row.provider_id) + '/cancel', {
+    method: 'POST', headers: { 'X-Idempotency-Key': 'replace-' + row.id }
+  });
+  requireInput(canceled.id === row.provider_id && canceled.status === 'canceled', 'O Pix anterior não foi cancelado.', 409);
+  const changed = db.prepare('UPDATE whatsapp_orders SET replaced_by=? WHERE id=? AND replaced_by IS NULL AND paid_at IS NULL AND confirmed_at IS NULL')
+    .run(body.requestId, row.id);
+  requireInput(changed.changes || whatsappOrder(row.id)?.replaced_by === body.requestId, 'O pedido mudou durante a troca.', 409);
+  return registerWhatsAppOrder(body);
+}
 async function confirmWhatsAppOrder(row, receivedAtPickup = false) {
+  requireInput(!row.canceled_at, 'O pedido foi cancelado.', 409);
   if (row.confirmed_at) return;
   const verified = await verifyWhatsAppPix(row);
   requireInput(verified.paid_at || (receivedAtPickup && verified.payment_method === 'pickup'),
@@ -503,6 +583,125 @@ async function confirmWhatsAppOrder(row, receivedAtPickup = false) {
     throw error;
   }
 }
+
+async function cancelPendingWhatsAppOrder(row) {
+  if (row.canceled_at) return;
+  requireInput(!row.paid_at && !row.confirmed_at && !row.replaced_by,
+    'O pedido mudou. Confira com a loja.', 409);
+  requireInput(row.payment_method !== 'pix' || row.provider_id, 'O Pix ainda não foi localizado. Confira com a loja.', 409);
+  if (row.provider_id) {
+    const checked = await verifyWhatsAppPix(row);
+    requireInput(!checked.paid_at, 'O Pix já foi pago.', 409);
+    if (!checked.pixExpired) {
+      const result = await onlinePix('/' + encodeURIComponent(row.provider_id) + '/cancel', {
+        method: 'POST', headers: { 'X-Idempotency-Key': 'cancel-whatsapp-' + row.id }
+      });
+      requireInput(result.id === row.provider_id && result.status === 'canceled',
+        'O cancelamento do Pix ainda não foi confirmado.', 409);
+    }
+  }
+  const updated = db.prepare(`UPDATE whatsapp_orders SET canceled_at=?, pix_code=NULL
+    WHERE id=? AND paid_at IS NULL AND confirmed_at IS NULL AND replaced_by IS NULL`).run(Date.now(), row.id);
+  requireInput(updated.changes, 'O pedido mudou durante o cancelamento.', 409);
+}
+
+function whatsappRequestChanges(row, { kind, items, address }) {
+  if (kind === 'cancel') {
+    requireInput(!row.paid_at && findOrder(row.id)?.paid_at == null, 'O pedido já foi pago.', 409);
+    return {};
+  }
+  if (kind === 'pickup') return { fulfillment: 'pickup', address: null };
+  requireInput(kind === 'change' && (items || address), 'Informe o que deve ser alterado.');
+  if (address !== undefined) requireInput(row.fulfillment === 'delivery' && typeof address === 'string' &&
+    address.trim().length > 0 && address.length <= 240, 'Informe o endereço completo.');
+  if (items !== undefined) {
+    const { lines, total } = pricedItems(items);
+    checkAvailability(lines);
+    return { items, cents: total + (row.fulfillment === 'delivery' ? whatsappDeliveryFee : 0), address,
+      preview: lines.map(item => ({ name: item.name, quantity: item.quantity, details: customizationLabel(item) })) };
+  }
+  return { address };
+}
+
+function decideWhatsAppRequest(row, requestId, approve) {
+  const request = db.prepare('SELECT * FROM whatsapp_order_requests WHERE order_id=? AND id=?').get(row.id, requestId);
+  const order = findOrder(row.id);
+  requireInput(request && order && ['preparing', 'ready'].includes(order.preparation) && !row.canceled_at,
+    'A solicitação ou o pedido mudou.', 409);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    let approvalNotice = null;
+    if (approve) {
+      const changes = whatsappRequestChanges(row, { ...JSON.parse(request.changes), kind: request.kind });
+      if (request.kind === 'cancel') {
+        requireInput(latest(row.id)?.status === 'pay_at_pickup', 'O pedido tem um pagamento em andamento ou já recebido.', 409);
+        db.prepare('UPDATE orders SET preparation=NULL WHERE id=?').run(row.id);
+        db.prepare("UPDATE attempts SET status='canceled' WHERE order_id=? AND status='pay_at_pickup'").run(row.id);
+        db.prepare('UPDATE whatsapp_orders SET canceled_at=? WHERE id=?').run(Date.now(), row.id);
+        db.prepare('DELETE FROM prepared_items WHERE order_id=?').run(row.id);
+        approvalNotice = 'A cozinha aprovou o cancelamento. Seu pedido foi cancelado.';
+      } else {
+        const cents = changes.cents ?? (request.kind === 'pickup' && row.fulfillment === 'delivery'
+          ? row.cents - whatsappDeliveryFee : row.cents);
+        requireInput(!(row.paid_at || order.paid_at) || cents === row.cents,
+          'Essa alteração muda um valor já pago. Acerte a diferença com o cliente antes de alterar o pedido.', 409);
+        const items = changes.items ? JSON.stringify(pricedItems(changes.items).lines) : row.items;
+        db.prepare('UPDATE whatsapp_orders SET items=?, cents=?, fulfillment=?, address=? WHERE id=?')
+          .run(items, cents, changes.fulfillment ?? row.fulfillment, changes.address === undefined ? row.address : changes.address, row.id);
+        db.prepare('UPDATE orders SET items=?, cents=? WHERE id=?').run(items, cents, row.id);
+        if (changes.items) db.prepare('DELETE FROM prepared_items WHERE order_id=?').run(row.id);
+        approvalNotice = request.kind === 'pickup'
+          ? 'A cozinha aprovou a troca. Seu pedido agora é para retirada.'
+          : 'A cozinha aprovou a alteração. Seu pedido foi atualizado.';
+        if (cents !== row.cents) approvalNotice += ' Novo total: ' +
+          new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(cents / 100) + '.';
+      }
+    }
+    const chat = request.chat ?? db.prepare(`SELECT id FROM attendant_chats
+      WHERE json_extract(state, '$.requestId')=? OR json_extract(state, '$.replaces')=?
+      ORDER BY (SELECT MAX(value ->> 'at') FROM json_each(state, '$.history')) DESC LIMIT 1`).get(row.id, row.id)?.id ?? null;
+    db.prepare(`INSERT INTO whatsapp_order_request_decisions
+      (request_id, order_id, kind, message, approved, decided_at, chat, approval_notice) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(request.id, row.id, request.kind, request.message, Number(approve), Date.now(), chat, approvalNotice);
+    db.prepare('DELETE FROM whatsapp_order_requests WHERE id=?').run(request.id);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+const sendingRequestDecisions = new Set();
+async function notifyRequestDecision(requestId) {
+  if (whatsapp.connectionStatus !== 'connected' || sendingRequestDecisions.has(requestId)) return;
+  const decision = db.prepare(`SELECT chat, kind, message, approved, approval_notice FROM whatsapp_order_request_decisions
+    WHERE request_id=? AND (approved=0 OR approval_notice IS NOT NULL) AND notified_at IS NULL AND chat IS NOT NULL`).get(requestId);
+  if (!decision) return;
+  sendingRequestDecisions.add(requestId);
+  try {
+    const label = decision.kind === 'cancel' ? 'de cancelamento' : decision.kind === 'pickup' ? 'de troca para retirada' : 'de alteração';
+    const standard = decision.approval_notice ??
+      'A cozinha não aprovou sua solicitação ' + label + '. Seu pedido segue como estava.';
+    const status = decision.approved ? 'approved' : 'declined';
+    const wording = await attendant.composeNotice(standard, {
+      action: 'request_' + status, orderRequest: { kind: decision.kind, status, message: decision.message }
+    });
+    if (await whatsapp.sendCustomer(decision.chat, wording)) {
+      db.prepare('UPDATE whatsapp_order_request_decisions SET notified_at=? WHERE request_id=?').run(Date.now(), requestId);
+    }
+  } catch (error) {
+    console.warn('Aviso de decisão da cozinha no WhatsApp:', error.code ?? error.name);
+  } finally {
+    sendingRequestDecisions.delete(requestId);
+  }
+}
+
+setInterval(() => {
+  if (whatsapp.connectionStatus !== 'connected') return;
+  const pending = db.prepare(`SELECT request_id FROM whatsapp_order_request_decisions
+    WHERE (approved=0 OR approval_notice IS NOT NULL) AND notified_at IS NULL AND chat IS NOT NULL ORDER BY decided_at LIMIT 10`).all();
+  for (const { request_id: id } of pending) void notifyRequestDecision(id);
+}, 15000).unref();
 function validateContact(cpf, phone) {
   requireInput(typeof cpf === 'string' && /^[\d.\s-]*$/.test(cpf) && typeof phone === 'string' &&
     /^[\d()\s-]*$/.test(phone), 'Confira o CPF e o telefone.');
@@ -691,7 +890,7 @@ createServer(async (req, res) => {
     const apiDocs = path === '/api-docs' || path.startsWith('/api-docs/');
     if (apiDocs) requireInput(local, 'Documentação disponível apenas neste computador.', 403);
     const menuCategory = /^\/api\/integration\/menus\/(donuts|xis)\.png$/.exec(path)?.[1];
-    const whatsappOrderPath = /^\/api\/integration\/orders\/whatsapp\/([0-9a-f-]{36})(\/pickup)?$/i.exec(path);
+    const whatsappOrderPath = /^\/api\/integration\/orders\/whatsapp\/([0-9a-f-]{36})(?:\/(pickup|replace|note|request|cancel))?$/i.exec(path);
     if (['/api/integration/orders', '/api/integration/orders/quote', '/api/integration/catalog'].includes(path) || menuCategory || whatsappOrderPath) {
       requireInput(local, 'Integração disponível apenas neste computador.', 403);
       requireInput(integrationKeyHash, 'Integração de pedidos indisponível.', 503);
@@ -709,11 +908,43 @@ createServer(async (req, res) => {
         });
       }
       if (whatsappOrderPath) {
-        const [, id, pickup] = whatsappOrderPath;
-        requireInput(req.method === (pickup ? 'POST' : 'GET'), 'Método não aceito.', 405);
+        const [, id, operation] = whatsappOrderPath;
+        requireInput(req.method === (operation ? 'POST' : 'GET'), 'Método não aceito.', 405);
         const row = whatsappOrder(id);
         requireInput(row, 'Pedido não encontrado.', 404);
-        return send(res, 200, pickup ? await switchWhatsAppToPickup(row) : whatsappOrderView(await verifyWhatsAppPix(row)));
+        if (operation === 'request') {
+          const { kind, message, items, address, chat } = await jsonBody(req);
+          const current = whatsappOrder(id);
+          requireInput(!current.canceled_at && ['preparing', 'ready'].includes(findOrder(id)?.preparation),
+            'Pedido fora da fila de preparo.', 409);
+          requireInput(typeof message === 'string' && message.trim() && message.length <= 2000, 'Solicitação inválida.');
+          const changes = whatsappRequestChanges(current, { kind, items, address });
+          requireInput(chat === undefined || (typeof chat === 'string' && /^\d+@(?:s\.whatsapp\.net|lid)$/.test(chat)),
+            'Conversa inválida.');
+          db.prepare(`INSERT OR REPLACE INTO whatsapp_order_requests (id, order_id, kind, message, changes, chat)
+            VALUES (?, ?, ?, ?, ?, ?)`).run(randomUUID(), id, kind, message, JSON.stringify(changes), chat ?? null);
+          return send(res, 200, { requested: true });
+        }
+        if (operation === 'cancel') {
+          await mutateWhatsAppOrder(id, () => cancelPendingWhatsAppOrder(whatsappOrder(id)));
+          return send(res, 200, { canceled: true });
+        }
+        if (operation === 'note') {
+          requireInput(row.confirmed_at, 'O pedido ainda não entrou em preparo.', 409);
+          const { kind, message } = await jsonBody(req);
+          requireInput(kind === 'pickup' || (kind === 'change' && typeof message === 'string' && message.length <= 2000),
+            'Solicitação inválida.');
+          db.prepare('INSERT OR REPLACE INTO whatsapp_order_notes VALUES (?, ?)')
+            .run(id, kind === 'pickup' ? 'Cliente solicitou retirada.' : message);
+          return send(res, 200, { noted: true });
+        }
+        if (operation === 'replace') {
+          const body = await jsonBody(req);
+          return send(res, 200, await mutateWhatsAppOrder(id, () => replaceWhatsAppPix(whatsappOrder(id), body)));
+        }
+        return send(res, 200, operation === 'pickup'
+          ? await mutateWhatsAppOrder(id, () => switchWhatsAppToPickup(whatsappOrder(id)))
+          : whatsappOrderView(await verifyWhatsAppPix(row)));
       }
       if (path !== '/api/integration/orders') {
         if (req.method !== 'GET') {
@@ -741,7 +972,8 @@ createServer(async (req, res) => {
       requireInput(req.headers['content-type']?.split(';')[0].trim().toLowerCase() === 'application/json',
         'Envie o pedido como application/json.', 415);
       const body = await jsonBody(req);
-      return send(res, 200, body?.channel === 'whatsapp' ? await registerWhatsAppOrder(body) : checkout(body, true));
+      return send(res, 200, body?.channel === 'whatsapp'
+        ? await mutateWhatsAppOrder(body.requestId, () => registerWhatsAppOrder(body)) : checkout(body, true));
     }
     if (path === '/admin/login' && req.method === 'POST') return await login(req, res, ip);
     const session = adminSession(req);
@@ -756,7 +988,7 @@ createServer(async (req, res) => {
     }
     if (path === '/api/admin/whatsapp') {
       if (req.method === 'POST') {
-        const { action, groupId } = await jsonBody(req);
+        const { action, groupId, responseMode } = await jsonBody(req);
         if (action === 'connect') {
           savePreference('auto_whatsapp', true);
           whatsapp.start();
@@ -779,6 +1011,11 @@ createServer(async (req, res) => {
         else if (action === 'disable') {
           savePreference('auto_replies', false);
           attendant.setActive(false);
+          whatsapp.cancelResponses();
+        }
+        else if (action === 'response-mode') {
+          requireInput(['immediate', 'humanized'].includes(responseMode), 'Selecione um modo de resposta válido.');
+          whatsapp.setResponseMode(responseMode);
         }
         else if (action === 'group') {
           requireInput(groupId === null || typeof groupId === 'string', 'Selecione um grupo válido.');
@@ -791,7 +1028,7 @@ createServer(async (req, res) => {
       const state = await whatsapp.status();
       return send(res, 200, {
         ...state, active: attendant.active, pixConfigured: whatsappPixConfigured, testNumber: attendant.testNumber,
-        orders: db.prepare('SELECT * FROM whatsapp_orders WHERE confirmed_at IS NULL ORDER BY created_at').all()
+        orders: db.prepare('SELECT * FROM whatsapp_orders WHERE confirmed_at IS NULL AND replaced_by IS NULL AND canceled_at IS NULL ORDER BY created_at').all()
           .map(row => { const { pixCode, ...order } = whatsappOrderView(row); return order; })
       });
     }
@@ -806,7 +1043,11 @@ createServer(async (req, res) => {
       const mobile = /^(55\d{2})(9?)([6-9]\d{7})$/.exec(digits);
       if (mobile) aliases.push(mobile[1] + (mobile[2] ? '' : '9') + mobile[3]);
       const linked = await Promise.all(aliases.map(alias => whatsapp.linkedChat(alias).catch(() => undefined)));
-      return send(res, 200, await attendant.resetConversation(digits, aliases, linked.filter(Boolean)));
+      const linkedChats = linked.filter(Boolean);
+      const storedChats = db.prepare('SELECT chat FROM attendant_chat_phones WHERE phone IN (SELECT value FROM json_each(?))')
+        .all(JSON.stringify(aliases)).map(row => row.chat);
+      whatsapp.resetResponseTiming([...aliases.map(alias => alias + '@s.whatsapp.net'), ...linkedChats, ...storedChats]);
+      return send(res, 200, await attendant.resetConversation(digits, aliases, linkedChats));
     }
     if (path === '/api/admin/whatsapp/codex') {
       requireInput(local, 'Conecte o ChatGPT no computador do totem.', 403);
@@ -825,11 +1066,19 @@ createServer(async (req, res) => {
     if (path === '/api/admin/whatsapp/groups' && req.method === 'GET') {
       return send(res, 200, await whatsapp.groups());
     }
-    const whatsappAction = /^\/api\/admin\/whatsapp\/orders\/([0-9a-f-]{36})\/(verify|confirm|courier|received)$/i.exec(path);
+    const whatsappAction = /^\/api\/admin\/whatsapp\/orders\/([0-9a-f-]{36})\/(verify|confirm|courier|received|decide)$/i.exec(path);
     if (whatsappAction && req.method === 'POST') {
       const [, id, action] = whatsappAction;
       const row = whatsappOrder(id);
       requireInput(row, 'Pedido não encontrado.', 404);
+      if (action === 'decide') {
+        const { requestId, approve } = await jsonBody(req);
+        requireInput(uuid(requestId) && typeof approve === 'boolean', 'Decisão inválida.');
+        decideWhatsAppRequest(whatsappOrder(id), requestId, approve);
+        void notifyRequestDecision(requestId);
+        return send(res, 200, { approved: approve });
+      }
+      requireInput(!row.canceled_at, 'O pedido foi cancelado.', 409);
       if (action === 'verify') return send(res, 200, { paid: !!(await verifyWhatsAppPix(row)).paid_at });
       if (action === 'confirm') {
         requireInput(row.payment_method === 'pickup', 'O Pix entra em preparo automaticamente após a confirmação.', 409);
@@ -985,7 +1234,7 @@ createServer(async (req, res) => {
       return send(res, 200, { id, available });
     }
     if (req.method === 'GET' && path === '/api/admin/orders') {
-      const list = db.prepare('SELECT * FROM orders WHERE preparation IS NOT NULL ORDER BY created_at').all();
+      const list = db.prepare("SELECT * FROM orders WHERE preparation IN ('preparing','ready','delivered') ORDER BY created_at").all();
       const paymentQueue = db.prepare(`
         SELECT orders.* FROM attempts JOIN orders ON orders.id=attempts.order_id
         WHERE attempts.status IN ('queued','pending','canceling','review')
@@ -997,7 +1246,13 @@ createServer(async (req, res) => {
       `).all().map(item => item.order_id + ':' + item.item_index);
       const deliveries = new Map(db.prepare("SELECT id, address, courier_sent_at FROM whatsapp_orders WHERE fulfillment='delivery' AND confirmed_at IS NOT NULL")
         .all().map(row => [row.id, { address: row.address, sent: !!row.courier_sent_at }]));
-      return send(res, 200, { orders: list.map(row => ({ ...publicOrder(row), delivery: deliveries.get(row.id) })), paymentQueue: paymentQueue.map(publicOrder), preparedItems,
+      const notes = new Map(db.prepare('SELECT order_id, note FROM whatsapp_order_notes').all().map(row => [row.order_id, row.note]));
+      const requests = new Map(db.prepare('SELECT * FROM whatsapp_order_requests').all().map(({ order_id, id, kind, message, changes }) => {
+        const { preview, cents, address } = JSON.parse(changes);
+        return [order_id, { id, kind, message, cents, address, items: preview }];
+      }));
+      return send(res, 200, { orders: list.map(row => ({ ...publicOrder(row), delivery: deliveries.get(row.id),
+        customerNote: notes.get(row.id), customerRequest: requests.get(row.id) })), paymentQueue: paymentQueue.map(publicOrder), preparedItems,
         mode, attendantHealth: attendantHealth(), authEnabled: !!adminPassword, adminLanUrl: adminLanUrl(req.socket) });
     }
     const preparationItem = path.match(/^\/api\/admin\/orders\/([0-9a-f-]{36})\/items\/(\d+)$/i);
@@ -1059,6 +1314,7 @@ createServer(async (req, res) => {
     const body = await jsonBody(req);
     const order = findOrder(id);
     requireInput(order, 'Pedido não encontrado.', 404);
+    requireInput(!whatsappOrder(id)?.canceled_at, 'O pedido foi cancelado.', 409);
     const attempt = latest(id);
     if (action === 'retry') {
       requireInput(uuid(body.requestId) && isMethod(body.method), 'Confira a forma de pagamento.');
