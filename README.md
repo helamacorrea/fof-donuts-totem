@@ -56,7 +56,9 @@ Informe `credit`, `debit` ou `pix` para colocar a cobrança na fila da Point. Us
 
 ## Atendente IA no WhatsApp
 
-No computador do totem, instale as dependências com `npm install` e disponibilize o Codex CLI no PATH. Abra **Painel da loja → Atendente IA**, conecte o WhatsApp pelo QR Code de **Aparelhos conectados**, depois use **Conectar ChatGPT → Abrir login do ChatGPT**. O login abre no navegador e fica separado da conta que o Codex já usa para desenvolvimento. Nos próximos inícios, o totem restaura o vínculo salvo do Baileys e verifica a sessão do Codex. O atendimento volta automaticamente quando as conexões e a integração estão disponíveis, salvo se tiver sido pausado no painel. A aba **Em preparo** indica quando alguma parte está desconectada ou pausada.
+No computador do totem, rode `npm install` para instalar as dependências, incluindo o Codex CLI local. Rode `npm start` e abra **Painel da loja → Atendente IA**. Conecte o WhatsApp pelo QR Code de **Aparelhos conectados**, depois use **Conectar ChatGPT → Abrir login do ChatGPT**. O login abre no navegador e fica separado da conta que o Codex já usa para desenvolvimento. Nos próximos inícios, o totem restaura o vínculo salvo do Baileys e verifica a sessão do Codex. O atendimento volta automaticamente quando as conexões e a integração estão disponíveis, salvo se tiver sido pausado no painel. A aba **Em preparo** indica quando alguma parte está desconectada ou pausada.
+
+Deixe `ATTENDANT_CODEX_BIN` vazio no `.env` para usar o Codex CLI instalado pelo projeto. Preencha a variável apenas para indicar um executável alternativo.
 
 Para Pix no WhatsApp, configure uma integração de QR Code do Mercado Pago e o ID externo de um caixa associado à loja. Em produção, use `MP_WHATSAPP_PIX_ACCESS_TOKEN` e `MP_WHATSAPP_QR_POS_ID`. Em sandbox, use `MP_WHATSAPP_PIX_TEST_ACCESS_TOKEN` e `MP_WHATSAPP_QR_TEST_POS_ID`. A API de QR dinâmico gera o Pix Copia e Cola sem pedir e-mail ao cliente. O modo mock aceita pedidos de retirada pela API e não cria Pix no Mercado Pago.
 

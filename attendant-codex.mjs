@@ -1,7 +1,10 @@
 import { spawn } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+
+const require = createRequire(import.meta.url);
 
 export function createAttendantCodex() {
   let child;
@@ -34,9 +37,8 @@ export function createAttendantCodex() {
         'HOMEDRIVE', 'HOMEPATH', 'TEMP', 'TMP', 'LANG', 'HOME']) if (process.env[key]) env[key] = process.env[key];
       env.CODEX_HOME = home;
       const configured = process.env.ATTENDANT_CODEX_BIN;
-      const windows = process.platform === 'win32' && !configured;
-      const proc = spawn(configured || (windows ? 'cmd.exe' : 'codex'),
-        windows ? ['/d', '/s', '/c', 'codex', ...options] : options,
+      const args = configured ? options : [require.resolve('@openai/codex/bin/codex.js'), ...options];
+      const proc = spawn(configured || process.execPath, args,
         { cwd: home, env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
       child = proc;
       const stopped = () => {
@@ -45,7 +47,7 @@ export function createAttendantCodex() {
         startup = undefined;
         for (const task of [...pending.values(), ...turns.values()]) {
           clearTimeout(task.timer);
-          task.reject(new Error('Codex App Server indisponível. Confira a instalação do Codex CLI.'));
+          task.reject(new Error('Codex App Server indisponível. Confira a instalação do projeto e ATTENDANT_CODEX_BIN.'));
         }
         pending.clear();
         turns.clear();
