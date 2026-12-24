@@ -176,7 +176,7 @@ function addMissingColumns(table, definitions) {
 db.exec('BEGIN IMMEDIATE');
 try {
   const previous = addMissingColumns('whatsapp_orders', {
-    fulfillment: "TEXT NOT NULL DEFAULT 'pickup'", address: 'TEXT',
+    fulfillment: "TEXT NOT NULL DEFAULT 'pickup'", address: 'TEXT', created_at: 'INTEGER NOT NULL DEFAULT 0',
     provider_id: 'TEXT', pix_code: 'TEXT', paid_at: 'INTEGER', confirmed_at: 'INTEGER',
     courier_sent_at: 'INTEGER', replaced_by: 'TEXT', canceled_at: 'INTEGER',
     payment_method: "TEXT NOT NULL DEFAULT 'pickup'"
@@ -189,6 +189,10 @@ try {
     ON whatsapp_orders(provider_id) WHERE provider_id IS NOT NULL`);
   addMissingColumns('whatsapp_order_requests', { changes: "TEXT NOT NULL DEFAULT '{}'", chat: 'TEXT' });
   addMissingColumns('whatsapp_order_request_decisions', { chat: 'TEXT', notified_at: 'INTEGER', approval_notice: 'TEXT' });
+  addMissingColumns('attempts', {
+    provider_id: 'TEXT', provider_status: 'TEXT', failures: 'INTEGER NOT NULL DEFAULT 0',
+    cancel_key: 'TEXT', cancel_requested: 'INTEGER NOT NULL DEFAULT 0', simulation: 'TEXT'
+  });
   db.exec('COMMIT');
 } catch (error) {
   db.exec('ROLLBACK');
@@ -298,17 +302,19 @@ function checkAvailability(lines) {
 }
 const publicOrder = row => {
   const attempt = latest(row.id);
+  const paymentStatus = attempt?.status ?? (row.paid_at ? 'paid' : 'review');
+  const observedAt = attempt ? Math.max(row.created_at, attempt.next_at - 3000) : row.created_at;
   return {
     id: row.id, customer: row.customer, dining: row.dining, items: JSON.parse(row.items), cents: row.cents,
     createdAt: row.created_at,
-    source: row.source ?? (attempt.method === 'cash' ? 'manual' : null),
+    source: row.source ?? (attempt?.method === 'cash' ? 'manual' : null),
     preparingAt: row.preparing_at ?? (row.preparation
       ? db.prepare('SELECT confirmed_at FROM whatsapp_orders WHERE id=?').get(row.id)?.confirmed_at ??
-        row.paid_at ?? Math.max(row.created_at, attempt.next_at - 3000) : null),
-    paidAt: row.paid_at ?? (attempt.status === 'paid' ? Math.max(row.created_at, attempt.next_at - 3000) : null),
+        row.paid_at ?? observedAt : null),
+    paidAt: row.paid_at ?? (paymentStatus === 'paid' ? observedAt : null),
     deliveredAt: row.delivered_at,
-    preparation: row.preparation, payment: { requestId: attempt.request_id, method: attempt.method, status: attempt.status,
-      terminalStatus: attempt.provider_status, canSimulate: !production && !!attempt.provider_id && attempt.status === 'pending' }
+    preparation: row.preparation, payment: { requestId: attempt?.request_id ?? null, method: attempt?.method ?? null, status: paymentStatus,
+      terminalStatus: attempt?.provider_status ?? null, canSimulate: !production && !!attempt?.provider_id && paymentStatus === 'pending' }
   };
 };
 
@@ -513,7 +519,7 @@ setInterval(async () => {
       else await verifyWhatsAppPix(row);
     }
   } catch (error) {
-    console.warn('Consulta do Pix WhatsApp:', error.status ?? error.name);
+    console.warn('Consulta do Pix WhatsApp:', error.code ?? error.status ?? error.name, error.message);
   } finally {
     checkingWhatsAppPix = false;
   }
@@ -892,6 +898,7 @@ const send = (res, status, body) => res.writeHead(status, {
 const retryable = ['declined', 'expired', 'canceled', 'error'];
 
 createServer(async (req, res) => {
+  let operation = 'requisição HTTP';
   try {
     const url = new URL(req.url, 'http://localhost');
     const path = url.pathname;
@@ -1246,6 +1253,7 @@ createServer(async (req, res) => {
       return send(res, 200, { id, available });
     }
     if (req.method === 'GET' && path === '/api/admin/orders') {
+      operation = 'listar pedidos do painel';
       const list = db.prepare("SELECT * FROM orders WHERE preparation IN ('preparing','ready','delivered') ORDER BY created_at").all();
       const paymentQueue = db.prepare(`
         SELECT orders.* FROM attempts JOIN orders ON orders.id=attempts.order_id
@@ -1378,7 +1386,7 @@ createServer(async (req, res) => {
       error: error.status === 429 ? 'Limite temporário do Mercado Pago. Aguarde e tente novamente.'
         : 'O Mercado Pago não confirmou a operação. Confira o status antes de repetir.'
     });
-    console.error('Falha interna:', error.code ?? error.name);
+    console.error('Falha interna ao ' + operation + ':', error.code ?? error.name, error.message);
     return send(res, 500, { error: 'Falha interna. O pedido pode ser retomado nesta tela.' });
   }
 }).listen(Number(process.env.PORT || 3000), bindHost, () => {
