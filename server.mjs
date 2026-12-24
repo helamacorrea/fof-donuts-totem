@@ -141,7 +141,8 @@ db.exec(`
     id TEXT PRIMARY KEY, customer TEXT NOT NULL, items TEXT NOT NULL, cents INTEGER NOT NULL,
     fulfillment TEXT NOT NULL, address TEXT, created_at INTEGER NOT NULL,
     payment_method TEXT NOT NULL DEFAULT 'pickup',
-    provider_id TEXT UNIQUE, pix_code TEXT, paid_at INTEGER, confirmed_at INTEGER, courier_sent_at INTEGER
+    provider_id TEXT, pix_code TEXT, paid_at INTEGER, confirmed_at INTEGER, courier_sent_at INTEGER,
+    replaced_by TEXT, canceled_at INTEGER
   );
   CREATE TABLE IF NOT EXISTS product_changes (id TEXT PRIMARY KEY, product TEXT);
   CREATE TABLE IF NOT EXISTS archived_categories (id TEXT PRIMARY KEY);
@@ -152,42 +153,48 @@ db.exec(`
     PRIMARY KEY (order_id, item_index)
   );
 `);
-if (!db.prepare('PRAGMA table_info(whatsapp_orders)').all().some(column => column.name === 'payment_method')) {
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    db.exec(`ALTER TABLE whatsapp_orders ADD COLUMN payment_method TEXT NOT NULL DEFAULT 'pickup';
-      UPDATE whatsapp_orders SET payment_method='pix'
-      WHERE fulfillment='delivery' OR pix_code IS NOT NULL OR provider_id IS NOT NULL;`);
-    db.exec('COMMIT');
-  } catch (error) {
-    db.exec('ROLLBACK');
-    throw error;
-  }
-}
-const codexAttendant = createAttendantCodex();
-if (!db.prepare('PRAGMA table_info(whatsapp_orders)').all().some(column => column.name === 'replaced_by')) {
-  db.exec('ALTER TABLE whatsapp_orders ADD COLUMN replaced_by TEXT');
-}
-if (!db.prepare('PRAGMA table_info(whatsapp_orders)').all().some(column => column.name === 'canceled_at')) {
-  db.exec('ALTER TABLE whatsapp_orders ADD COLUMN canceled_at INTEGER');
-}
 db.exec(`CREATE TABLE IF NOT EXISTS whatsapp_order_notes (
   order_id TEXT PRIMARY KEY, note TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS whatsapp_order_requests (
   id TEXT PRIMARY KEY, order_id TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, message TEXT NOT NULL,
-  changes TEXT NOT NULL
+  changes TEXT NOT NULL, chat TEXT
 );
 CREATE TABLE IF NOT EXISTS whatsapp_order_request_decisions (
   request_id TEXT PRIMARY KEY, order_id TEXT NOT NULL, kind TEXT NOT NULL, message TEXT NOT NULL,
-  approved INTEGER NOT NULL, decided_at INTEGER NOT NULL, chat TEXT, notified_at INTEGER
+  approved INTEGER NOT NULL, decided_at INTEGER NOT NULL, chat TEXT, notified_at INTEGER, approval_notice TEXT
 )`);
-if (!db.prepare('PRAGMA table_info(whatsapp_order_requests)').all().some(column => column.name === 'chat')) {
-  db.exec('ALTER TABLE whatsapp_order_requests ADD COLUMN chat TEXT');
+
+function addMissingColumns(table, definitions) {
+  const existing = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(column => column.name));
+  for (const [column, definition] of Object.entries(definitions)) {
+    if (!existing.has(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+  return existing;
 }
-if (!db.prepare('PRAGMA table_info(whatsapp_order_request_decisions)').all().some(column => column.name === 'approval_notice')) {
-  db.exec('ALTER TABLE whatsapp_order_request_decisions ADD COLUMN approval_notice TEXT');
+
+db.exec('BEGIN IMMEDIATE');
+try {
+  const previous = addMissingColumns('whatsapp_orders', {
+    fulfillment: "TEXT NOT NULL DEFAULT 'pickup'", address: 'TEXT',
+    provider_id: 'TEXT', pix_code: 'TEXT', paid_at: 'INTEGER', confirmed_at: 'INTEGER',
+    courier_sent_at: 'INTEGER', replaced_by: 'TEXT', canceled_at: 'INTEGER',
+    payment_method: "TEXT NOT NULL DEFAULT 'pickup'"
+  });
+  if (!previous.has('payment_method')) {
+    db.exec(`UPDATE whatsapp_orders SET payment_method='pix'
+      WHERE fulfillment='delivery' OR pix_code IS NOT NULL OR provider_id IS NOT NULL`);
+  }
+  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS whatsapp_orders_provider_id
+    ON whatsapp_orders(provider_id) WHERE provider_id IS NOT NULL`);
+  addMissingColumns('whatsapp_order_requests', { changes: "TEXT NOT NULL DEFAULT '{}'", chat: 'TEXT' });
+  addMissingColumns('whatsapp_order_request_decisions', { chat: 'TEXT', notified_at: 'INTEGER', approval_notice: 'TEXT' });
+  db.exec('COMMIT');
+} catch (error) {
+  db.exec('ROLLBACK');
+  throw error;
 }
+const codexAttendant = createAttendantCodex();
 const attendant = createAttendant({ db, codex: codexAttendant, async localApi(path, body) {
   const response = await fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/api/integration' + path, {
     method: body ? 'POST' : 'GET', signal: AbortSignal.timeout(12000),
