@@ -72,6 +72,22 @@ Use a chave Bearer da integração nas rotas abaixo. O atendimento usa essas mes
 - `POST /api/integration/orders` com `channel: "whatsapp"` recebe `requestId`, `customer`, `items`, `fulfillment` e `paymentMethod` (`pix` ou `pickup`). Para entrega, envie também `address` com a cidade de Farroupilha. Envie `expectedCents` do orçamento para que uma mudança de preço bloqueie o envio.
 - `GET /api/integration/orders/whatsapp/{requestId}` consulta o estado do pedido. Se um Pix de retirada ainda está pendente, `POST /api/integration/orders/whatsapp/{requestId}/pickup` cancela o Pix antes de mudar para pagamento no balcão.
 
+### Validação da nova Ana
+
+Rode `npm run ana` para conversar com a Ana usando o GPT-6 Luna. Se ainda não houver uma sessão do ChatGPT, o terminal abrirá o navegador para você entrar e autorizar o uso do seu plano. A sessão é guardada na pasta `.fof-donuts-ana` do perfil local e renovada quando necessário. Digite `/sair` para encerrar.
+
+Deixe `ATTENDANT_RESPONSES_ACCESS_TOKEN` vazio para usar o login automático. Se informar uma credencial nessa variável, o terminal a usa diretamente. `ATTENDANT_RESPONSES_MODEL` permite selecionar outro modelo disponível para a conta.
+
+O terminal usa o mesmo `runAgent` do WhatsApp e guarda a conversa em memória. Para consultar catálogo, cardápio e orçamento, deixe o totem rodando localmente com `ORDER_API_KEY` configurada. É possível preparar resumos de pedidos no terminal. O registro de pedidos e as cobranças ficam bloqueados nesse canal de teste.
+
+Leia `agent/agent.js` a partir de `runAgent` para acompanhar um turno. Escreva os procedimentos em `agent/skills/<nome>/SKILL.md`, com `name` igual ao nome da pasta e `description` em uma linha no cabeçalho. O modelo recebe o catálogo das skills e carrega o conteúdo quando chama `load_skill`.
+
+O adaptador em `agent/whatsapp-attendant.js` expõe a interface usada pelo servidor para receber mensagens, ativar e pausar o atendimento, compor avisos e limpar conversas. Para a integração em homologação, instancie o adaptador com `db`, `localApi`, `requestResponse` e `model`.
+
+Use uma cópia do SQLite e um número de teste na homologação. O adaptador lê históricos e carrinhos legados e grava o estado da conversa no formato v2. Preserve uma cópia do banco anterior à primeira execução para poder voltar ao atendente legado. Valide o envio de cardápios, a revisão e confirmação em mensagens distintas, a consulta de pedidos, o Pix em sandbox e o cancelamento de respostas quando chegam novas mensagens.
+
+O login atual do painel usa o Codex App Server. Para validar o uso direto da assinatura, use o fluxo oficial [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source), confirme a elegibilidade da implantação e autorize os escopos da Responses API. Injete um provedor de token autorizado com `createResponsesRequester({ getAccessToken })` e confirme o acesso ao modelo com uma resposta completa em homologação. O cliente OAuth deve gerenciar a renovação das credenciais.
+
 ## Diagnóstico de pagamentos
 
 Os eventos ficam em `data/sandbox-payments.jsonl` ou `data/mock-payments.jsonl`. Filtre pelo `attemptId` para acompanhar uma tentativa. Compare o recebimento da simulação (`simulation_requested`), a resposta da API (`provider_request` com `operation: simulate`), as consultas (`operation: poll`) e a confirmação gravada (`status_observed`). Os horários são em UTC. `durationMs` mede o tempo da chamada externa e `providerUpdatedAt` mostra o horário informado pelo Mercado Pago, quando disponível. Em falhas temporárias, `retryAt` registra quando a próxima consulta está prevista.
