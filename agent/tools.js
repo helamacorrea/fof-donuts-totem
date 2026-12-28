@@ -130,9 +130,15 @@ export const tools = [
       type: "object",
       properties: {
         kind: {
-          type: "string",
-          enum: ["change", "pickup"],
-          description: "Alterar itens/endereço ou converter para retirada."
+            type: "string",
+            enum: ["change", "pickup", "balcao"],
+            description: `
+                change: alterar produtos ou endereço.
+                pickup: solicitar retirada à cozinha.
+                balcao: converter pedido aguardando Pix para
+                retirada com pagamento no balcão, após
+                confirmação do cliente.
+            `
         },
         message: {
           type: "string",
@@ -151,6 +157,22 @@ export const tools = [
       additionalProperties: false,
       strict: false
     }
+  },
+  {
+      type: "function",
+      name: "cancelarPedido",
+      description: "Cancela um pedido pendente ou solicita cancelamento à cozinha.",
+      parameters: {
+          type: "object",
+          properties: {
+              message: {
+                  type: "string",
+                  description: "Motivo do cancelamento."
+              }
+          },
+          required: ["message"],
+          additionalProperties: false
+      }
   }
 ];
 
@@ -211,19 +233,13 @@ export async function executeTool(call) {
         args.paymentMethod
       );
     case "cancelarPedido":
-      return cancelarPedido(args.message);
+        return cancelarPedido(args.message);
 
     case "consultarPedido":
       return consultarPedido();
 
-    case "cancelarPedido":
-      return solicitarAlteracao({
-        kind: "cancel",
-        message: args.message
-      });
-
     case "alterarPedido":
-      return solicitarAlteracao(args);
+        return alterarPedido(args);
 
     default:
       throw new Error("Ferramenta desconhecida");
@@ -354,5 +370,137 @@ async function solicitarAlteracao(body) {
         body
     );
 
-    return response.json();
+    const result = await response.json();
+
+    return {
+        ...result,
+        status: "aguardando_aprovacao",
+        requiresKitchenApproval: true
+    };
+}
+
+async function cancelarPedido(message) {
+    const pedido = await consultarPedido();
+
+    if (pedido.error) return pedido;
+
+    if (pedido.canceled) {
+        return { canceled: true };
+    }
+
+    if (pedido.paid) {
+        return {
+            error: "Pedido já pago. Encaminhe para atendimento humano."
+        };
+    }
+
+    if (!pedido.confirmed) {
+        const response = await api(
+            `/orders/whatsapp/${pedido.id}/cancel`,
+            {}
+        );
+
+        return response.json();
+    }
+
+    return solicitarAlteracao({
+        kind: "cancel",
+        message
+    });
+}
+
+async function substituirPedido(pedido, items, address) {
+    const response = await api("/orders/quote", {
+        items,
+        fulfillment: pedido.fulfillment
+    });
+
+    const quote = await response.json();
+
+    const replacement = await api(
+        `/orders/whatsapp/${pedido.id}/replace`,
+        {
+            requestId: randomUUID(),
+            customer: pedido.customer,
+            items,
+            fulfillment: pedido.fulfillment,
+            paymentMethod: "pix",
+            expectedCents: quote.cents,
+            address: address ?? pedido.address
+        }
+    );
+
+    const result = await replacement.json();
+
+    pedidoRegistrado = result.id;
+
+    return {
+        success: true,
+        status: "alterado",
+        requiresKitchenApproval: false,
+        pixChanged: result.pixCode !== pedido.pixCode,
+        pedido: result
+    };
+}
+
+async function mudarParaBalcao(pedido) {
+    const response = await api(
+        `/orders/whatsapp/${pedido.id}/pickup`,
+        {}
+    );
+
+    const result = await response.json();
+
+    pedidoRegistrado = result.id;
+
+    return {
+        success: true,
+        status: "confirmado",
+        requiresKitchenApproval: false,
+        pedido: result
+    };
+}
+
+async function alterarPedido(args) {
+    const pedido = await consultarPedido();
+
+    if (pedido.error) return pedido;
+
+    if (pedido.canceled) {
+        return { error: "Pedido cancelado." };
+    }
+
+    if (pedido.confirmed) {
+        return solicitarAlteracao(args);
+    }
+
+    if (pedido.paymentMethod !== "pix" || pedido.paid) {
+        return { error: "Confira o estado do pedido com a loja." };
+    }
+
+    if (args.kind === "pickup") {
+        return {
+            error: "Para mudar para retirada, confirme se o cliente aceita pagar no balcão."
+        };
+    }
+
+    if (args.kind === "balcao") {
+        return mudarParaBalcao(pedido);
+    }
+
+    if (args.kind === "change") {
+        if (!args.items?.length) {
+            return {
+                error: "Informe a lista completa dos produtos."
+            };
+        }
+
+        return substituirPedido(
+            pedido,
+            args.items,
+            args.address || undefined
+        );
+    }
+
+    return { error: "Alteração não suportada." };
 }

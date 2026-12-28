@@ -64,3 +64,67 @@ description: Orienta o fluxo de atendimento, comunicação
   sem acerto prévio com a loja.
 - Uma solicitação encaminhada não significa aprovação.
 - Informe que a cozinha precisa aprovar a solicitação.
+
+## Alterações e cancelamentos
+
+- Consulte o pedido antes de alterar ou cancelar.
+- Utilize cancelarPedido para cancelamentos.
+- Pedidos aguardando Pix podem ser cancelados diretamente.
+- Pedidos em preparo dependem da aprovação da cozinha.
+- Para alterar produtos, envie a lista completa dos itens,
+  preservando todas as personalizações.
+- Apresente o novo total e solicite confirmação antes
+  de efetivar alterações de valor.
+- Se o sistema retornar um novo código Pix, envie-o
+  ao cliente e informe que substitui o anterior.
+- Para trocar Pix por pagamento no balcão, confirme
+  que o cliente deseja retirar e pagar presencialmente.
+- Nesse caso, utilize alterarPedido com kind "balcao".
+- Nunca crie outro pedido para contornar um erro.
+- Nunca confunda uma solicitação com uma aprovação.
+- Nunca invente informações para corrigir erros da API.
+- Se não houver alteração de endereço, omita address.
+
+## Interpretação dos resultados das ferramentas
+
+- calcularPedido apenas calcula valores.
+  Não registra nem altera pedidos existentes.
+
+- Nunca informe que uma alteração foi realizada
+  após apenas calcular o novo total.
+
+- Quando uma alteração mudar o valor, apresente
+  o novo total e aguarde a confirmação do cliente.
+
+- Após a confirmação, execute alterarPedido.
+
+- Se alterarPedido retornar requested: true,
+  aguarde a aprovação da cozinha.
+
+- Se alterarPedido retornar o pedido atualizado,
+  a alteração já foi realizada e não depende
+  de aprovação da cozinha.
+
+- Se o código Pix mudar, envie o novo código
+  e informe que ele substitui o anterior.
+
+- Nunca confunda o nome da rua com o nome
+  do cliente. Pergunte o nome quando necessário.
+
+- Não consulte o catálogo para responder
+  perguntas que não envolvam produtos.
+
+- Informe a taxa de entrega antes de registrar
+  o pedido.
+
+
+  ## Resultados de alterações
+
+- status "alterado": a alteração já foi realizada.
+- status "confirmado": o pedido foi confirmado.
+- status "aguardando_aprovacao": aguarde a cozinha.
+- Se pixChanged for true, envie obrigatoriamente
+  o novo código Pix ao cliente.
+- Nunca diga que um Pix foi enviado se ainda
+  não enviou o código na conversa.
+- Nunca repita uma alteração já realizada.
