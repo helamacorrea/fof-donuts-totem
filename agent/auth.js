@@ -66,7 +66,7 @@ async function requestToken(params) {
     };
 }
 
-export async function login() {
+export async function login(onUrl) {
     const saved = await readCredentials();
 
     const hostId = saved.hostId || `urn:uuid:${randomUUID()}`;
@@ -121,7 +121,7 @@ export async function login() {
                 return;
             }
 
-            res.end("Autorização recebida. Volte ao terminal.");
+            res.end("Autorização recebida. Volte à Ana.");
             finish(null, params);
         });
 
@@ -138,7 +138,8 @@ export async function login() {
         server.once("error", error => finish(error));
 
         server.listen(1455, "127.0.0.1", () => {
-            open(url.toString()).catch(error => finish(error));
+            if (onUrl) onUrl(url.toString());
+            else open(url.toString()).catch(error => finish(error));
         });
     });
 
@@ -183,24 +184,43 @@ export async function login() {
     return tokens.access_token;
 }
 
-export async function getAccessToken() {
+export function startLogin() {
+    return new Promise((resolve, reject) => {
+        login(resolve).catch(reject);
+    });
+}
+
+let refresh;
+
+export async function getAccessToken({ interactive = true } = {}) {
     const saved = await readCredentials();
 
     if (!saved.access_token) {
-        return login();
+        return interactive ? login() : null;
     }
 
     if (Date.now() < saved.expires_at - 60000) {
         return saved.access_token;
     }
 
-    const tokens = await requestToken({
-        grant_type: "refresh_token",
-        client_id: saved.client_id,
-        refresh_token: saved.refresh_token
-    });
+    refresh ??= (async () => {
+        const tokens = await requestToken({
+            grant_type: "refresh_token",
+            client_id: saved.client_id,
+            refresh_token: saved.refresh_token
+        });
 
-    await saveCredentials({ ...saved, ...tokens });
+        await saveCredentials({ ...saved, ...tokens });
+        return tokens.access_token;
+    })().finally(() => { refresh = null; });
 
-    return tokens.access_token;
+    return refresh;
+}
+
+export async function getStatus() {
+    try {
+        return { connected: Boolean(await getAccessToken({ interactive: false })) };
+    } catch {
+        return { connected: false };
+    }
 }

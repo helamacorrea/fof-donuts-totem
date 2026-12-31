@@ -26,7 +26,7 @@ async function processStream(stream) {
     throw new Error("Resposta não concluída");
 }
 
-export async function runAgent(message, history = []) {
+export async function runAgent(message, history = [], state = {}, context = {}) {
 
     const skills = await discoverSkills();
 
@@ -41,6 +41,10 @@ export async function runAgent(message, history = []) {
 
     const messages = [
         ...history,
+        {
+            role: "developer",
+            content: "Estado persistido desta conversa: " + JSON.stringify(state)
+        },
         { role: "user", content: message }
     ];
 
@@ -78,7 +82,7 @@ export async function runAgent(message, history = []) {
             let result;
 
             try {
-                result = await executeTool(call);
+                result = await executeTool(call, state, context);
             } catch (error) {
                 console.error("❌", error.message);
 

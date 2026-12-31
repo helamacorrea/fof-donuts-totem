@@ -208,7 +208,7 @@ async function loadSkill(name) {
   return fs.readFile(file, "utf8");
 }
 
-export async function executeTool(call) {
+export async function executeTool(call, state, context = {}) {
   const args = JSON.parse(call.arguments);
 
   switch (call.name) {
@@ -219,27 +219,42 @@ export async function executeTool(call) {
       return consultarCatalogo();
 
     case "enviarCardapio":
-      return enviarCardapio(args.categoria);
+      return enviarCardapio(args.categoria, context.sendImage);
 
     case "calcularPedido":
       return calcularPedido(
         args.items,
-        args.fulfillment
+        args.fulfillment,
+        state
       );
-    case "criarPedido":
-      return criarPedido(
+    case "criarPedido": {
+      const result = await criarPedido(
         args.customer,
         args.address,
-        args.paymentMethod
+        args.paymentMethod,
+        state,
+        context.beforeMutation
       );
+      if (!context.sendPix || !result.pixCode) return result;
+
+      const { pixCode, ...pedido } = result;
+      context.sendPix(pixCode);
+      return { ...pedido, pixQueued: true };
+    }
     case "cancelarPedido":
-        return cancelarPedido(args.message);
+        return cancelarPedido(args.message, state, context.beforeMutation);
 
     case "consultarPedido":
-      return consultarPedido();
+      return consultarPedido(state);
 
-    case "alterarPedido":
-        return alterarPedido(args);
+    case "alterarPedido": {
+      const result = await alterarPedido(args, state, context.beforeMutation);
+      if (!context.sendPix || !result.pixChanged || !result.pedido?.pixCode) return result;
+
+      const { pixCode, ...pedido } = result.pedido;
+      context.sendPix(pixCode);
+      return { ...result, pedido, pixQueued: true };
+    }
 
     default:
       throw new Error("Ferramenta desconhecida");
@@ -247,7 +262,8 @@ export async function executeTool(call) {
 }
 
 
-async function api(path, body) {
+async function api(path, body, beforeMutation) {
+  beforeMutation?.();
   const response = await fetch(
     `${process.env.ORDER_API_URL}${path}`,
     {
@@ -275,7 +291,7 @@ async function consultarCatalogo() {
   return response.json();
 }
 
-async function enviarCardapio(categoria) {
+async function enviarCardapio(categoria, sendImage) {
   if (!["donuts", "xis"].includes(categoria)) {
     throw new Error("Categoria inválida");
   }
@@ -283,6 +299,11 @@ async function enviarCardapio(categoria) {
   const response = await api(`/menus/${categoria}.png`);
 
   const image = Buffer.from(await response.arrayBuffer());
+
+  if (sendImage) {
+    await sendImage(image, categoria === "xis" ? "Cardápio de xis" : "Cardápio de donuts");
+    return { success: true, categoria, sent: true };
+  }
 
   await fs.writeFile(`cardapio-${categoria}.png`, image);
 
@@ -293,10 +314,7 @@ async function enviarCardapio(categoria) {
   };
 }
 
-let pedidoPendente = null;
-let pedidoRegistrado = null;
-
-async function calcularPedido(items, fulfillment) {
+async function calcularPedido(items, fulfillment, state) {
   const response = await api("/orders/quote", {
     items,
     fulfillment
@@ -304,7 +322,7 @@ async function calcularPedido(items, fulfillment) {
 
   const quote = await response.json();
 
-  pedidoPendente = {
+  state.pedidoPendente = {
     requestId: randomUUID(),
     items,
     fulfillment,
@@ -314,12 +332,12 @@ async function calcularPedido(items, fulfillment) {
   return quote;
 }
 
-async function criarPedido(customer, address, paymentMethod) {
-  if (!pedidoPendente) {
+async function criarPedido(customer, address, paymentMethod, state, beforeMutation) {
+  if (!state.pedidoPendente) {
     return { error: "Calcule o pedido primeiro." };
   }
 
-  if (pedidoPendente.fulfillment === "delivery") {
+  if (state.pedidoPendente.fulfillment === "delivery") {
     if (!address || paymentMethod !== "pix") {
       return {
         error: "Entrega exige endereço e pagamento Pix."
@@ -328,36 +346,36 @@ async function criarPedido(customer, address, paymentMethod) {
   }
 
   const response = await api("/orders", {
-    ...pedidoPendente,
+    ...state.pedidoPendente,
     channel: "whatsapp",
     customer,
     address,
     paymentMethod
-  });
+  }, beforeMutation);
 
   const result = await response.json();
 
-  pedidoRegistrado = pedidoPendente.requestId;
+  state.pedidoRegistrado = state.pedidoPendente.requestId;
 
   return result;
 }
 
-async function consultarPedido() {
-  if (!pedidoRegistrado) {
+async function consultarPedido(state) {
+  if (!state.pedidoRegistrado) {
     return {
       error: "Nenhum pedido registrado nesta sessão."
     };
   }
 
   const response = await api(
-    `/orders/whatsapp/${pedidoRegistrado}`
+    `/orders/whatsapp/${state.pedidoRegistrado}`
   );
 
   return response.json();
 }
 
-async function solicitarAlteracao(body) {
-    if (!pedidoRegistrado) {
+async function solicitarAlteracao(body, state, beforeMutation) {
+    if (!state.pedidoRegistrado) {
         return { error: "Nenhum pedido registrado nesta sessão." };
     }
 
@@ -366,8 +384,9 @@ async function solicitarAlteracao(body) {
     }
 
     const response = await api(
-        `/orders/whatsapp/${pedidoRegistrado}/request`,
-        body
+        `/orders/whatsapp/${state.pedidoRegistrado}/request`,
+        body,
+        beforeMutation
     );
 
     const result = await response.json();
@@ -379,8 +398,8 @@ async function solicitarAlteracao(body) {
     };
 }
 
-async function cancelarPedido(message) {
-    const pedido = await consultarPedido();
+async function cancelarPedido(message, state, beforeMutation) {
+    const pedido = await consultarPedido(state);
 
     if (pedido.error) return pedido;
 
@@ -397,7 +416,8 @@ async function cancelarPedido(message) {
     if (!pedido.confirmed) {
         const response = await api(
             `/orders/whatsapp/${pedido.id}/cancel`,
-            {}
+            {},
+            beforeMutation
         );
 
         return response.json();
@@ -406,10 +426,10 @@ async function cancelarPedido(message) {
     return solicitarAlteracao({
         kind: "cancel",
         message
-    });
+    }, state, beforeMutation);
 }
 
-async function substituirPedido(pedido, items, address) {
+async function substituirPedido(pedido, items, address, state, beforeMutation) {
     const response = await api("/orders/quote", {
         items,
         fulfillment: pedido.fulfillment
@@ -427,12 +447,13 @@ async function substituirPedido(pedido, items, address) {
             paymentMethod: "pix",
             expectedCents: quote.cents,
             address: address ?? pedido.address
-        }
+        },
+        beforeMutation
     );
 
     const result = await replacement.json();
 
-    pedidoRegistrado = result.id;
+    state.pedidoRegistrado = result.id;
 
     return {
         success: true,
@@ -443,15 +464,16 @@ async function substituirPedido(pedido, items, address) {
     };
 }
 
-async function mudarParaBalcao(pedido) {
+async function mudarParaBalcao(pedido, state, beforeMutation) {
     const response = await api(
         `/orders/whatsapp/${pedido.id}/pickup`,
-        {}
+        {},
+        beforeMutation
     );
 
     const result = await response.json();
 
-    pedidoRegistrado = result.id;
+    state.pedidoRegistrado = result.id;
 
     return {
         success: true,
@@ -461,8 +483,8 @@ async function mudarParaBalcao(pedido) {
     };
 }
 
-async function alterarPedido(args) {
-    const pedido = await consultarPedido();
+async function alterarPedido(args, state, beforeMutation) {
+    const pedido = await consultarPedido(state);
 
     if (pedido.error) return pedido;
 
@@ -471,7 +493,7 @@ async function alterarPedido(args) {
     }
 
     if (pedido.confirmed) {
-        return solicitarAlteracao(args);
+        return solicitarAlteracao(args, state, beforeMutation);
     }
 
     if (pedido.paymentMethod !== "pix" || pedido.paid) {
@@ -485,7 +507,7 @@ async function alterarPedido(args) {
     }
 
     if (args.kind === "balcao") {
-        return mudarParaBalcao(pedido);
+        return mudarParaBalcao(pedido, state, beforeMutation);
     }
 
     if (args.kind === "change") {
@@ -498,7 +520,9 @@ async function alterarPedido(args) {
         return substituirPedido(
             pedido,
             args.items,
-            args.address || undefined
+            args.address || undefined,
+            state,
+            beforeMutation
         );
     }
 

@@ -56,9 +56,7 @@ Informe `credit`, `debit` ou `pix` para colocar a cobrança na fila da Point. Us
 
 ## Atendente IA no WhatsApp
 
-No computador do totem, rode `npm install` para instalar as dependências, incluindo o Codex CLI local. Rode `npm start` e abra **Painel da loja → Atendente IA**. Conecte o WhatsApp pelo QR Code de **Aparelhos conectados**, depois use **Conectar ChatGPT → Abrir login do ChatGPT**. O login abre no navegador e fica separado da conta que o Codex já usa para desenvolvimento. Nos próximos inícios, o totem restaura o vínculo salvo do Baileys e verifica a sessão do Codex. O atendimento volta automaticamente quando as conexões e a integração estão disponíveis, salvo se tiver sido pausado no painel. A aba **Em preparo** indica quando alguma parte está desconectada ou pausada.
-
-Deixe `ATTENDANT_CODEX_BIN` vazio no `.env` para usar o Codex CLI instalado pelo projeto. Preencha a variável apenas para indicar um executável alternativo.
+No computador do totem, rode `npm install` e `npm start`. Abra **Painel da loja → Atendente IA** e conecte o WhatsApp pelo QR Code de **Aparelhos conectados**. No card **ChatGPT**, clique em **Conectar ChatGPT**, abra o link e autorize o uso do plano no navegador do totem. Use **Verificar conexão** e **Ativar atendente**. Ao reiniciar, o servidor restaura o vínculo do WhatsApp e verifica a sessão do ChatGPT. As respostas voltam conforme as preferências salvas e a configuração da integração.
 
 Para Pix no WhatsApp, configure uma integração de QR Code do Mercado Pago e o ID externo de um caixa associado à loja. Em produção, use `MP_WHATSAPP_PIX_ACCESS_TOKEN` e `MP_WHATSAPP_QR_POS_ID`. Em sandbox, use `MP_WHATSAPP_PIX_TEST_ACCESS_TOKEN` e `MP_WHATSAPP_QR_TEST_POS_ID`. A API de QR dinâmico gera o Pix Copia e Cola sem pedir e-mail ao cliente. O modo mock aceita pedidos de retirada pela API e não cria Pix no Mercado Pago.
 
@@ -72,21 +70,19 @@ Use a chave Bearer da integração nas rotas abaixo. O atendimento usa essas mes
 - `POST /api/integration/orders` com `channel: "whatsapp"` recebe `requestId`, `customer`, `items`, `fulfillment` e `paymentMethod` (`pix` ou `pickup`). Para entrega, envie também `address` com a cidade de Farroupilha. Envie `expectedCents` do orçamento para que uma mudança de preço bloqueie o envio.
 - `GET /api/integration/orders/whatsapp/{requestId}` consulta o estado do pedido. Se um Pix de retirada ainda está pendente, `POST /api/integration/orders/whatsapp/{requestId}/pickup` cancela o Pix antes de mudar para pagamento no balcão.
 
-### Validação da nova Ana
+### Arquitetura da Ana
 
-Rode `npm run ana` para conversar com a Ana usando o GPT-6 Luna. Se ainda não houver uma sessão do ChatGPT, o terminal abrirá o navegador para você entrar e autorizar o uso do seu plano. A sessão é guardada na pasta `.fof-donuts-ana` do perfil local e renovada quando necessário. Digite `/sair` para encerrar.
+- `agent/auth.js` usa o OAuth do ChatGPT para o painel e o terminal. A sessão compartilhada fica em `~/.ana-auth/credentials.json` no perfil do usuário do totem. `agent/openai.js` usa o token dessa sessão na Responses API.
+- `agent/agent.js` passa as instruções, o histórico e o estado do atendimento ao modelo definido em `MODEL`. O mesmo loop executa as ferramentas solicitadas e devolve seus resultados ao modelo.
+- `agent/tools.js` executa as ferramentas e descobre as skills em `agent/skills/<nome>/SKILL.md`. O catálogo de skills usa o nome da pasta e a linha `description` do arquivo. A ferramenta `loadSkill` carrega o conteúdo quando o modelo solicita. As ferramentas comerciais usam `ORDER_API_URL`, por exemplo `http://127.0.0.1:3000/api/integration`, e `ORDER_API_KEY`. Ajuste a porta à configuração do totem.
+- `agent/memory.js` grava o histórico e o estado do pedido por conversa na tabela `agent_memory` do SQLite selecionado por `PAYMENT_MODE`. Sem essa variável, usa `data/mock.sqlite`.
+- `whatsapp.mjs` mantém a conexão Baileys. `whatsapp-response-timing.mjs` agrupa mensagens e controla os atrasos e a digitação. `whatsapp-attendant.mjs` chama a Ana com a memória da conversa, envia cardápios e manda o Pix original em uma mensagem separada após a resposta. Os avisos do backend entram no histórico pela mesma fila do atendimento.
 
-Deixe `ATTENDANT_RESPONSES_ACCESS_TOKEN` vazio para usar o login automático. Se informar uma credencial nessa variável, o terminal a usa diretamente. `ATTENDANT_RESPONSES_MODEL` permite selecionar outro modelo disponível para a conta.
+### Terminal
 
-O terminal usa o mesmo `runAgent` do WhatsApp e guarda a conversa em memória. Para consultar catálogo, cardápio e orçamento, deixe o totem rodando localmente com `ORDER_API_KEY` configurada. É possível preparar resumos de pedidos no terminal. O registro de pedidos e as cobranças ficam bloqueados nesse canal de teste.
+Com o `.env` configurado, rode `npm run ana`. O terminal usa o mesmo agente, a mesma sessão OAuth e o identificador de memória `terminal-teste`. Se não houver sessão salva, a primeira interação abre o login no navegador. Os cardápios solicitados viram arquivos PNG locais. Digite `sair` para encerrar.
 
-Leia `agent/agent.js` a partir de `runAgent` para acompanhar um turno. Escreva os procedimentos em `agent/skills/<nome>/SKILL.md`, com `name` igual ao nome da pasta e `description` em uma linha no cabeçalho. O modelo recebe o catálogo das skills e carrega o conteúdo quando chama `load_skill`.
-
-O adaptador em `agent/whatsapp-attendant.js` expõe a interface usada pelo servidor para receber mensagens, ativar e pausar o atendimento, compor avisos e limpar conversas. Para a integração em homologação, instancie o adaptador com `db`, `localApi`, `requestResponse` e `model`.
-
-Use uma cópia do SQLite e um número de teste na homologação. O adaptador lê históricos e carrinhos legados e grava o estado da conversa no formato v2. Preserve uma cópia do banco anterior à primeira execução para poder voltar ao atendente legado. Valide o envio de cardápios, a revisão e confirmação em mensagens distintas, a consulta de pedidos, o Pix em sandbox e o cancelamento de respostas quando chegam novas mensagens.
-
-O login atual do painel usa o Codex App Server. Para validar o uso direto da assinatura, use o fluxo oficial [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source), confirme a elegibilidade da implantação e autorize os escopos da Responses API. Injete um provedor de token autorizado com `createResponsesRequester({ getAccessToken })` e confirme o acesso ao modelo com uma resposta completa em homologação. O cliente OAuth deve gerenciar a renovação das credenciais.
+As ferramentas comerciais do terminal usam a API definida em `ORDER_API_URL`. Para testar pedidos e pagamentos sem operar na loja, aponte essa variável para um totem em mock ou sandbox.
 
 ## Diagnóstico de pagamentos
 

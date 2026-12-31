@@ -10,7 +10,6 @@
     "ana": "node --env-file=.env agent/terminal.js"
   },
   "dependencies": {
-    "@openai/codex": "0.156.1",
     "@whiskeysockets/baileys": "^7.3.0",
     "jose": "^6.3.1",
     "open": "^11.0.4",
