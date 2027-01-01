@@ -135,12 +135,24 @@ export function priceCart(lines) {
   const count = predicate => lines.reduce((sum, line) => sum + (predicate(line) ? line.quantity : 0), 0);
   const donuts = count(isDonut);
   const sandwiches = count(line => ['xis', 'burgers'].includes(line.category));
-  const subtotal = lines.reduce((sum, line) => sum + lineUnitCents(line) * line.quantity, 0);
-  const comboDonuts = count(line => isDonut(line) && line.cents === donutPrices[1]);
+  const grossLineCents = lines.map(line => lineUnitCents(line) * line.quantity);
+  const subtotal = grossLineCents.reduce((sum, cents) => sum + cents, 0);
+  const isComboDonut = line => isDonut(line) && line.cents === donutPrices[1];
+  const comboDonuts = count(isComboDonut);
   const donutTotal = Math.floor(comboDonuts / 4) * donutPrices[4] + donutPrices[comboDonuts % 4];
   const discount = comboDonuts * donutPrices[1] - donutTotal;
+  let allocatedUnits = 0;
+  let allocatedDiscount = 0;
+  const lineSubtotals = lines.map((line, index) => {
+    if (!discount || !isComboDonut(line)) return grossLineCents[index];
+    allocatedUnits += line.quantity;
+    const cumulativeDiscount = Math.floor(discount * allocatedUnits / comboDonuts);
+    const lineDiscount = cumulativeDiscount - allocatedDiscount;
+    allocatedDiscount = cumulativeDiscount;
+    return grossLineCents[index] - lineDiscount;
+  });
   return {
-    total: subtotal - discount, discount,
+    total: subtotal - discount, discount, lineSubtotals,
     issue: count(line => line.id === 'nutella' || line.nutella) > donuts ? 'Escolha um donut para cada adicional de Nutella.'
       : count(line => line.id === 'fritas-adicional') > sandwiches ? 'Escolha um lanche para cada adicional de fritas.' : ''
   };

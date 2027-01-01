@@ -384,9 +384,9 @@ function pricedItems(items) {
     used.add(key);
     return { ...product, quantity: line.quantity, nutella, without: removed, choices };
   });
-  const { total, issue } = priceCart(lines);
+  const { total, issue, lineSubtotals } = priceCart(lines);
   requireInput(!issue, issue);
-  return { lines, total };
+  return { lines, total, lineSubtotals };
 }
 const whatsappOrder = id => db.prepare('SELECT * FROM whatsapp_orders WHERE id=?').get(id);
 const whatsappDeliveryFee = 1000;
@@ -962,10 +962,18 @@ createServer(async (req, res) => {
         requireInput(req.method === 'POST', 'Use POST para simular o total.', 405);
         const { items, fulfillment } = await jsonBody(req);
         requireInput(['pickup', 'delivery'].includes(fulfillment), 'Informe retirada ou entrega.');
-        const { lines, total } = pricedItems(items);
+        const { lines, total, lineSubtotals } = pricedItems(items);
         checkAvailability(lines);
-        return send(res, 200, { cents: total + (fulfillment === 'delivery' ? whatsappDeliveryFee : 0),
-          items: lines.map(item => ({ name: item.name, quantity: item.quantity, details: customizationLabel(item) }))
+        const deliveryFeeCents = fulfillment === 'delivery' ? whatsappDeliveryFee : 0;
+        return send(res, 200, {
+          cents: total + deliveryFeeCents,
+          deliveryFeeCents,
+          items: lines.map((item, index) => ({
+            name: item.name,
+            quantity: item.quantity,
+            details: customizationLabel(item),
+            subtotalCents: lineSubtotals[index]
+          }))
         });
       }
       if (whatsappOrderPath) {

@@ -60,7 +60,7 @@ export function createAttendant({ db, run = runAgent }) {
         { role: 'user', content: text },
         { role: 'assistant', content: response }
       );
-      if (pixCode) await message.send(pixCode);
+      if (pixCode) await message.send("```" + pixCode + "```");
     } finally {
       if (committed) {
         saveMemory(chat, memory);
