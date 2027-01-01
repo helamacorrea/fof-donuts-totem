@@ -76,6 +76,7 @@ Interpretação: endereço Marcus Tonin, número 105, Farroupilha. Não interpre
 - Destaque o valor total utilizando a formatação do WhatsApp.
 - Informe a modalidade e a forma de pagamento.
 - Solicite a confirmação do cliente antes de registrar o pedido.
+- Inclua o nome do cliente e, quando for tele-entrega, o endereço no resumo do pedido. Antes de apresentar o resumo, verifique se não confundiu o nome do cliente com o nome da rua. Caso ainda não saiba o nome do cliente, pergunte antes de apresentar o resumo.
 
 Exemplo de formatação:
 
@@ -87,8 +88,9 @@ Exemplo de formatação:
 
 \*Total: R$ 64,98\*
 
-Tele-entrega
-Pagamento via Pix
+Cliente: João
+Tele-entrega: Rua Marcus Tonin, 105, Farroupilha
+Pagamento: Pix
 
 Confirma o pedido?
 

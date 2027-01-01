@@ -138,15 +138,17 @@ input[type=radio] { accent-color: var(--pink); }
 .welcome {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-areas: "title photo" "action photo";
   min-height: min(610px, 74vh);
   overflow: hidden;
   border-radius: 36px;
   background: #f9d2e1;
 }
-.welcome-copy { display: grid; align-content: center; gap: 28px; padding: clamp(26px, 6vw, 72px); }
-.welcome h1 { font-size: clamp(3rem, 7vw, 6rem); line-height: .91; }
+.welcome h1 { grid-area: title; align-self: start; margin: 0; padding: clamp(24px, 4vw, 56px); font-size: clamp(2.5rem, 7.5vw, 6rem); line-height: 1; }
+.welcome-action { grid-area: action; align-self: end; padding: clamp(24px, 4vw, 56px); }
 .welcome .primary { display: flex; align-items: center; justify-content: space-between; min-height: 64px; }
 .welcome-photo {
+  grid-area: photo;
   min-height: 280px;
   background: #f4a6c2 url('/welcome.png') center / cover;
 }
@@ -190,10 +192,9 @@ input[type=radio] { accent-color: var(--pink); }
 .stage .cart-lines { padding: 4px 16px; border: 1px solid var(--line); border-radius: 20px; background: var(--white); }
 .stage .cart-row + .cart-row { border-top: 1px solid var(--line); }
 @media (max-aspect-ratio: 4/5), (max-width: 670px) {
-  .welcome { grid-template-columns: 1fr; min-height: 0; }
-  .welcome-photo { order: -1; min-height: clamp(290px, 48vh, 720px); }
-  .welcome-copy { gap: 18px; }
-  .welcome h1 br { display: none; }
+  .welcome { grid-template-columns: minmax(0, 1fr); grid-template-areas: "title" "photo" "action"; min-height: 0; }
+  .welcome-photo { min-height: clamp(290px, 48vh, 720px); }
+  .welcome h1 { text-align: center; }
 }
 
 :root {
