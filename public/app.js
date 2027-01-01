@@ -567,7 +567,7 @@ function attendantNotice() {
   if (!assistantHealth) return '';
   const problems = [
     assistantHealth.whatsapp !== 'connected' && (assistantHealth.whatsapp === 'connecting' ? 'WhatsApp conectando' : 'WhatsApp desconectado'),
-    !assistantHealth.codex && 'Codex desconectado',
+    !assistantHealth.chatgpt && 'ChatGPT desconectado',
     !assistantHealth.active && 'atendimento desativado'
   ].filter(Boolean);
   return problems.length ? `<aside class="attendant-notice" role="status">
@@ -576,7 +576,7 @@ function attendantNotice() {
   </aside>` : '';
 }
 let whatsappGroups = [];
-let attendantCodexStatus;
+let attendantChatGPTStatus;
 let attendantLoginUrl;
 
 function renderWhatsAppPanel() {
@@ -601,10 +601,10 @@ function renderWhatsAppPanel() {
       </select></label><button class="secondary">Salvar grupo</button></form>` : ''}
     </article>
     <article class="panel">
-      <h2>Codex App Server</h2>
-      <p>${(assistantHealth?.codex ?? attendantCodexStatus?.connected) ? 'ChatGPT conectado' : 'Conecte sua conta do ChatGPT no computador do totem.'}</p>
-      <button class="secondary" data-whatsapp-action="codex-login">Conectar ChatGPT</button>
-      <button class="secondary" data-whatsapp-action="codex-status">Verificar conexão</button>
+      <h2>ChatGPT</h2>
+      <p>${(assistantHealth?.chatgpt ?? attendantChatGPTStatus?.connected) ? 'ChatGPT conectado' : 'Conecte sua conta do ChatGPT no computador do totem.'}</p>
+      <button class="secondary" data-whatsapp-action="chatgpt-login">Conectar ChatGPT</button>
+      <button class="secondary" data-whatsapp-action="chatgpt-status">Verificar conexão</button>
       ${attendantLoginUrl ? `<p><a href="${escapeHtml(attendantLoginUrl)}" target="_blank" rel="noopener noreferrer">Abrir login do ChatGPT</a></p>` : ''}
       <p>${state.active ? 'Respostas automáticas ativas' : 'Respostas automáticas pausadas'}</p>
       ${!state.pixConfigured ? '<p>Configure a credencial e o caixa do QR dinâmico para usar Pix no WhatsApp.</p>' : ''}
@@ -1075,13 +1075,14 @@ app.addEventListener('click', async event => {
   if (button.dataset.whatsappAction) {
     return runAction(button, async () => {
       const action = button.dataset.whatsappAction;
-      if (action === 'codex-login') {
-        const data = await api('/api/admin/whatsapp/codex', {});
+      if (action === 'chatgpt-login') {
+        const data = await api('/api/admin/whatsapp/chatgpt', {});
         attendantLoginUrl = data.url;
         showAdmin();
-      } else if (action === 'codex-status') {
-        attendantCodexStatus = await api('/api/admin/whatsapp/codex');
-        if (attendantCodexStatus.connected) attendantLoginUrl = null;
+      } else if (action === 'chatgpt-status') {
+        attendantChatGPTStatus = await api('/api/admin/whatsapp/chatgpt');
+        if (assistantHealth) assistantHealth.chatgpt = attendantChatGPTStatus.connected;
+        if (attendantChatGPTStatus.connected) attendantLoginUrl = null;
         showAdmin();
       } else if (action === 'groups') {
         whatsappGroups = await api('/api/admin/whatsapp/groups');

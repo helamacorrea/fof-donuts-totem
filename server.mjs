@@ -8,7 +8,7 @@ import { products as defaultProducts, categories, priceCart, isDonut, ingredient
   productChoiceGroups, customizationLabel } from './public/catalog.mjs';
 import { renderWhatsAppMenu } from './whatsapp-menu.mjs';
 import { createWhatsAppConnection } from './whatsapp.mjs';
-import { createAttendantCodex } from './attendant-codex.mjs';
+import { getStatus, startLogin } from './agent/auth.js';
 import { createAttendant } from './whatsapp-attendant.mjs';
 
 const mode = process.env.PAYMENT_MODE || 'mock';
@@ -163,7 +163,11 @@ CREATE TABLE IF NOT EXISTS whatsapp_order_requests (
 CREATE TABLE IF NOT EXISTS whatsapp_order_request_decisions (
   request_id TEXT PRIMARY KEY, order_id TEXT NOT NULL, kind TEXT NOT NULL, message TEXT NOT NULL,
   approved INTEGER NOT NULL, decided_at INTEGER NOT NULL, chat TEXT, notified_at INTEGER, approval_notice TEXT
+);
+CREATE TABLE IF NOT EXISTS ana_order_events (
+  order_id TEXT NOT NULL, event TEXT NOT NULL, sent_at INTEGER, PRIMARY KEY(order_id, event)
 )`);
+const queueOrderNotice = db.prepare('INSERT OR IGNORE INTO ana_order_events (order_id, event) VALUES (?, ?)');
 
 function addMissingColumns(table, definitions) {
   const existing = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(column => column.name));
@@ -209,42 +213,27 @@ try {
   db.exec('ROLLBACK');
   throw error;
 }
-const codexAttendant = createAttendantCodex();
-const attendant = createAttendant({ db, codex: codexAttendant, async localApi(path, body) {
-  const response = await fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/api/integration' + path, {
-    method: body ? 'POST' : 'GET', signal: AbortSignal.timeout(12000),
-    headers: { Authorization: 'Bearer ' + integrationKey, 'Content-Type': 'application/json' },
-    ...(body ? { body: JSON.stringify(body) } : {})
-  });
-  if (!response.ok) {
-    throw new HttpError(response.status, 'Falha na API de pedidos.');
-  }
-  return path.endsWith('.png') ? Buffer.from(await response.arrayBuffer()) : response.json();
-} });
+const attendant = createAttendant({ db });
 const whatsapp = createWhatsAppConnection(db, message => attendant.reply(message), {
   isActive: () => attendant.active
 });
 const readPreference = key => db.prepare('SELECT value FROM attendant_settings WHERE key=?').get(key)?.value;
 const savePreference = (key, on) => db.prepare('INSERT OR REPLACE INTO attendant_settings VALUES (?, ?)').run(key, on ? '1' : '0');
-let codexConnected = false;
-let checkingAttendant = false;
+let chatGPTConnected = false;
 function attendantHealth() {
-  return { whatsapp: whatsapp.connectionStatus, codex: codexConnected, active: attendant.active };
+  return { whatsapp: whatsapp.connectionStatus, chatgpt: chatGPTConnected, active: attendant.active };
 }
+let checkingAttendant = false;
 async function restoreAttendant() {
   if (checkingAttendant) return;
   checkingAttendant = true;
   try {
-    const wantsReplies = readPreference('auto_replies') !== '0';
-    const wantsWhatsApp = readPreference('auto_whatsapp') !== '0';
-    if (wantsReplies && whatsapp.hasSavedSession) {
-      codexConnected = (await codexAttendant.status()).connected;
+    if (readPreference('auto_replies') !== '0' && whatsapp.hasSavedSession) {
+      chatGPTConnected = (await getStatus()).connected;
     }
-    attendant.setActive(wantsReplies && wantsWhatsApp && whatsapp.connectionStatus === 'connected' &&
-      codexConnected && !!integrationKeyHash && whatsappPixConfigured);
-  } catch {
-    codexConnected = false;
-    attendant.setActive(false);
+    attendant.setActive(readPreference('auto_replies') !== '0' &&
+      readPreference('auto_whatsapp') !== '0' && whatsapp.connectionStatus === 'connected' &&
+      chatGPTConnected && !!integrationKeyHash && whatsappPixConfigured);
   } finally {
     checkingAttendant = false;
   }
@@ -395,9 +384,9 @@ function pricedItems(items) {
     used.add(key);
     return { ...product, quantity: line.quantity, nutella, without: removed, choices };
   });
-  const { total, issue } = priceCart(lines);
+  const { total, issue, lineSubtotals } = priceCart(lines);
   requireInput(!issue, issue);
-  return { lines, total };
+  return { lines, total, lineSubtotals };
 }
 const whatsappOrder = id => db.prepare('SELECT * FROM whatsapp_orders WHERE id=?').get(id);
 const whatsappDeliveryFee = 1000;
@@ -606,6 +595,7 @@ async function confirmWhatsAppOrder(row, receivedAtPickup = false) {
       VALUES (?, ?, ?, ?, ?, ?, ?)`).run(randomUUID(), row.id, row.id,
       verified.payment_method, paidAt ? 'paid' : 'pay_at_pickup', now, now);
     db.prepare('UPDATE whatsapp_orders SET confirmed_at=?, paid_at=? WHERE id=?').run(now, paidAt, row.id);
+    if (verified.payment_method === 'pix' && paidAt) queueOrderNotice.run(row.id, 'pix_paid');
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');
@@ -686,9 +676,7 @@ function decideWhatsAppRequest(row, requestId, approve) {
           new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(cents / 100) + '.';
       }
     }
-    const chat = request.chat ?? db.prepare(`SELECT id FROM attendant_chats
-      WHERE json_extract(state, '$.requestId')=? OR json_extract(state, '$.replaces')=?
-      ORDER BY (SELECT MAX(value ->> 'at') FROM json_each(state, '$.history')) DESC LIMIT 1`).get(row.id, row.id)?.id ?? null;
+    const chat = request.chat ?? orderChat(row.id) ?? null;
     db.prepare(`INSERT INTO whatsapp_order_request_decisions
       (request_id, order_id, kind, message, approved, decided_at, chat, approval_notice) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(request.id, row.id, request.kind, request.message, Number(approve), Date.now(), chat, approvalNotice);
@@ -700,22 +688,31 @@ function decideWhatsAppRequest(row, requestId, approve) {
   }
 }
 
+function orderChat(orderId) {
+  return db.prepare('SELECT chat FROM ana_order_chats WHERE order_id=?').get(orderId)?.chat
+    ?? db.prepare(`SELECT chat_id FROM agent_memory
+      WHERE json_extract(memory, '$.state.pedidoRegistrado')=?
+        AND (chat_id LIKE '%@s.whatsapp.net' OR chat_id LIKE '%@lid')
+      LIMIT 1`).get(orderId)?.chat_id
+    ?? db.prepare(`SELECT id FROM attendant_chats
+      WHERE json_extract(state, '$.requestId')=? OR json_extract(state, '$.replaces')=?
+      ORDER BY (SELECT MAX(value ->> 'at') FROM json_each(state, '$.history')) DESC LIMIT 1`).get(orderId, orderId)?.id;
+}
+
 const sendingRequestDecisions = new Set();
 async function notifyRequestDecision(requestId) {
   if (whatsapp.connectionStatus !== 'connected' || sendingRequestDecisions.has(requestId)) return;
-  const decision = db.prepare(`SELECT chat, kind, message, approved, approval_notice FROM whatsapp_order_request_decisions
-    WHERE request_id=? AND (approved=0 OR approval_notice IS NOT NULL) AND notified_at IS NULL AND chat IS NOT NULL`).get(requestId);
+  const decision = db.prepare(`SELECT order_id, chat, kind, approval_notice FROM whatsapp_order_request_decisions
+    WHERE request_id=? AND (approved=0 OR approval_notice IS NOT NULL) AND notified_at IS NULL`).get(requestId);
   if (!decision) return;
+  const chat = decision.chat ?? orderChat(decision.order_id);
+  if (!chat) return;
   sendingRequestDecisions.add(requestId);
   try {
     const label = decision.kind === 'cancel' ? 'de cancelamento' : decision.kind === 'pickup' ? 'de troca para retirada' : 'de alteração';
-    const standard = decision.approval_notice ??
+    const text = decision.approval_notice ??
       'A cozinha não aprovou sua solicitação ' + label + '. Seu pedido segue como estava.';
-    const status = decision.approved ? 'approved' : 'declined';
-    const wording = await attendant.composeNotice(standard, {
-      action: 'request_' + status, orderRequest: { kind: decision.kind, status, message: decision.message }
-    });
-    if (await whatsapp.sendCustomer(decision.chat, wording)) {
+    if (await attendant.notify(chat, text, whatsapp.sendCustomer)) {
       db.prepare('UPDATE whatsapp_order_request_decisions SET notified_at=? WHERE request_id=?').run(Date.now(), requestId);
     }
   } catch (error) {
@@ -725,11 +722,45 @@ async function notifyRequestDecision(requestId) {
   }
 }
 
+const sendingOrderNotices = new Set();
+async function notifyOrderNotice({ order_id: id, event }) {
+  const key = id + ':' + event;
+  if (sendingOrderNotices.has(key)) return;
+  const chat = orderChat(id);
+  if (!chat) return;
+  sendingOrderNotices.add(key);
+  try {
+    const text = event === 'pix_paid'
+      ? 'Pagamento Pix confirmado! Seu pedido está em preparo.'
+      : 'Seu pedido saiu para entrega';
+    if (await attendant.notify(chat, text, whatsapp.sendCustomer)) {
+      db.prepare('UPDATE ana_order_events SET sent_at=? WHERE order_id=? AND event=?').run(Date.now(), id, event);
+    }
+  } catch (error) {
+    console.warn('Aviso de pedido no WhatsApp:', error.code ?? error.name);
+  } finally {
+    sendingOrderNotices.delete(key);
+  }
+}
+
+const knownOrderChats = `
+  SELECT order_id FROM ana_order_chats
+  UNION SELECT json_extract(memory, '$.state.pedidoRegistrado') FROM agent_memory
+    WHERE chat_id LIKE '%@s.whatsapp.net' OR chat_id LIKE '%@lid'
+  UNION SELECT json_extract(state, '$.requestId') FROM attendant_chats
+  UNION SELECT json_extract(state, '$.replaces') FROM attendant_chats
+`;
 setInterval(() => {
   if (whatsapp.connectionStatus !== 'connected') return;
   const pending = db.prepare(`SELECT request_id FROM whatsapp_order_request_decisions
-    WHERE (approved=0 OR approval_notice IS NOT NULL) AND notified_at IS NULL AND chat IS NOT NULL ORDER BY decided_at LIMIT 10`).all();
+    WHERE (approved=0 OR approval_notice IS NOT NULL) AND notified_at IS NULL
+      AND (chat IS NOT NULL OR order_id IN (${knownOrderChats}))
+    ORDER BY decided_at LIMIT 10`).all();
   for (const { request_id: id } of pending) void notifyRequestDecision(id);
+  const notices = db.prepare(`SELECT order_id, event FROM ana_order_events
+    WHERE sent_at IS NULL AND event IN ('pix_paid', 'delivery') AND order_id IN (${knownOrderChats})
+    ORDER BY rowid LIMIT 10`).all();
+  for (const notice of notices) void notifyOrderNotice(notice);
 }, 15000).unref();
 function validateContact(cpf, phone) {
   requireInput(typeof cpf === 'string' && /^[\d.\s-]*$/.test(cpf) && typeof phone === 'string' &&
@@ -931,10 +962,18 @@ createServer(async (req, res) => {
         requireInput(req.method === 'POST', 'Use POST para simular o total.', 405);
         const { items, fulfillment } = await jsonBody(req);
         requireInput(['pickup', 'delivery'].includes(fulfillment), 'Informe retirada ou entrega.');
-        const { lines, total } = pricedItems(items);
+        const { lines, total, lineSubtotals } = pricedItems(items);
         checkAvailability(lines);
-        return send(res, 200, { cents: total + (fulfillment === 'delivery' ? whatsappDeliveryFee : 0),
-          items: lines.map(item => ({ name: item.name, quantity: item.quantity, details: customizationLabel(item) }))
+        const deliveryFeeCents = fulfillment === 'delivery' ? whatsappDeliveryFee : 0;
+        return send(res, 200, {
+          cents: total + deliveryFeeCents,
+          deliveryFeeCents,
+          items: lines.map((item, index) => ({
+            name: item.name,
+            quantity: item.quantity,
+            details: customizationLabel(item),
+            subtotalCents: lineSubtotals[index]
+          }))
         });
       }
       if (whatsappOrderPath) {
@@ -1033,9 +1072,9 @@ createServer(async (req, res) => {
           requireInput(integrationKeyHash, 'Configure ORDER_API_KEY antes de ativar o atendente.', 409);
           requireInput(whatsappPixConfigured, 'Configure o QR dinâmico antes de ativar o atendente.', 409);
           requireInput((await whatsapp.status()).status === 'connected', 'Conecte o WhatsApp primeiro.', 409);
-          requireInput((await codexAttendant.status()).connected, 'Conecte o ChatGPT primeiro.', 409);
+          chatGPTConnected = (await getStatus()).connected;
+          requireInput(chatGPTConnected, 'Conecte o ChatGPT primeiro.', 409);
           savePreference('auto_replies', true);
-          codexConnected = true;
           attendant.setActive(true);
         }
         else if (action === 'disable') {
@@ -1079,15 +1118,15 @@ createServer(async (req, res) => {
       whatsapp.resetResponseTiming([...aliases.map(alias => alias + '@s.whatsapp.net'), ...linkedChats, ...storedChats]);
       return send(res, 200, await attendant.resetConversation(digits, aliases, linkedChats));
     }
-    if (path === '/api/admin/whatsapp/codex') {
+    if (path === '/api/admin/whatsapp/chatgpt') {
       requireInput(local, 'Conecte o ChatGPT no computador do totem.', 403);
       try {
         if (req.method === 'GET') {
-          const health = await codexAttendant.status();
-          codexConnected = health.connected;
+          const health = await getStatus();
+          chatGPTConnected = health.connected;
           return send(res, 200, health);
         }
-        if (req.method === 'POST') return send(res, 200, { url: await codexAttendant.login() });
+        if (req.method === 'POST') return send(res, 200, { url: await startLogin() });
       } catch (error) {
         throw new HttpError(503, error.message);
       }
@@ -1386,8 +1425,18 @@ createServer(async (req, res) => {
     if (action === 'prepare') {
       requireInput(attempt.status === 'paid' && body.status === 'delivered',
         'Somente pedidos pagos podem mudar de etapa.', 409);
-      db.prepare("UPDATE orders SET preparation=?, delivered_at=COALESCE(delivered_at, ?) WHERE id=?")
-        .run(body.status, Date.now(), id);
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.prepare("UPDATE orders SET preparation=?, delivered_at=COALESCE(delivered_at, ?) WHERE id=?")
+          .run(body.status, Date.now(), id);
+        if (!order.delivered_at && whatsappOrder(id)?.fulfillment === 'delivery') {
+          queueOrderNotice.run(id, 'delivery');
+        }
+        db.exec('COMMIT');
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
     }
     schedule();
     return send(res, 200, publicOrder(findOrder(id)));

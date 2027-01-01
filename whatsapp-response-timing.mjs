@@ -75,10 +75,6 @@ export function createResponseTiming({ mode, lastInbound, available, onMessage, 
             ...messages.at(-1),
             messages,
             commit,
-            async prepareEffect(wording) {
-              await type(wording);
-              remainingTyping = 0;
-            },
             cancelled: () => !current() || draft.signal.aborted,
             send: text => send({ text }, text),
             image: (image, caption) => send({ image, caption }, caption ?? '')
