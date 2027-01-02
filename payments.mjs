@@ -1,5 +1,19 @@
 export const methods = { pix: 'qr', credit: 'credit_card', debit: 'debit_card' };
 
+export function dynamicQrOrder(reference, cents, pos, expiration) {
+  const amount = (cents / 100).toFixed(2);
+  return {
+    type: 'qr', total_amount: amount, external_reference: reference, expiration_time: expiration,
+    config: { qr: { external_pos_id: pos, mode: 'dynamic' } },
+    transactions: { payments: [{ amount }] }
+  };
+}
+
+export function pixCode(order) {
+  const code = order.type_response?.qr_data;
+  return typeof code === 'string' && /^000201/i.test(code) && /0014br\.gov\.bcb\.pix/i.test(code) ? code : null;
+}
+
 export class ProviderError extends Error {
   constructor(status, retryAfter = 0) {
     super('O Mercado Pago não confirmou a operação.');
@@ -72,11 +86,16 @@ export function mercadoPago(token, log = () => {}) {
         }
       });
     },
+    createQr(attempt, cents, pos) {
+      return request('create', attempt, '/v1/orders', {
+        method: 'POST', key: attempt.id, body: dynamicQrOrder(attempt.id, cents, pos, 'PT5M')
+      });
+    },
     get(attempt) { return request('poll', attempt, path(attempt.provider_id)); },
     cancel(attempt) {
       return request('cancel', attempt, path(attempt.provider_id) + '/cancel', {
         method: 'POST', key: attempt.cancel_key,
-        headers: { 'x-allow-cancelable-status': 'at_terminal' }
+        headers: attempt.integration === 'qr' ? undefined : { 'x-allow-cancelable-status': 'at_terminal' }
       });
     },
     simulate(attempt, status) {
