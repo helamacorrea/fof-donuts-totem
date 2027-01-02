@@ -334,7 +334,8 @@ function addAttempt(orderId, requestId, method) {
 
 function checkout({ requestId, customer, items, method, dining = null, cpf = '', phone = '' }, manual = false) {
   const cash = manual && method === 'cash';
-  requireInput(uuid(requestId) && (isMethod(method) || cash), 'Confira a forma de pagamento.');
+  const pickup = manual && method === 'pickup';
+  requireInput(uuid(requestId) && (isMethod(method) || cash || pickup), 'Confira a forma de pagamento.');
   const previous = db.prepare('SELECT order_id FROM attempts WHERE request_id=?').get(requestId);
   if (previous) return publicOrder(findOrder(previous.order_id));
   const contact = manual ? validateContact(cpf, phone) : { cpf: null, phone: null };
@@ -348,18 +349,19 @@ function checkout({ requestId, customer, items, method, dining = null, cpf = '',
     db.prepare(`INSERT INTO orders (id, customer, items, cents, created_at, dining, source, customer_cpf, customer_phone)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(requestId, name, JSON.stringify(lines), total, Date.now(), dining, manual ? 'manual' : 'kiosk', contact.cpf, contact.phone);
-    if (cash) {
+    if (cash || pickup) {
       const now = Date.now();
-      db.prepare("INSERT INTO attempts (id, order_id, request_id, method, status, next_at, created_at) VALUES (?, ?, ?, 'cash', 'paid', ?, ?)")
-        .run(randomUUID(), requestId, requestId, now, now);
-      db.prepare("UPDATE orders SET preparation='preparing', paid_at=?, preparing_at=? WHERE id=?").run(now, now, requestId);
+      db.prepare("INSERT INTO attempts (id, order_id, request_id, method, status, next_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .run(randomUUID(), requestId, requestId, method, cash ? 'paid' : 'pay_at_pickup', now, now);
+      db.prepare("UPDATE orders SET preparation='preparing', paid_at=?, preparing_at=? WHERE id=?")
+        .run(cash ? now : null, now, requestId);
     } else addAttempt(requestId, requestId, method);
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');
     throw error;
   }
-  logPayment(cash ? 'cash_received' : 'attempt_queued', latest(requestId));
+  logPayment(cash ? 'cash_received' : pickup ? 'pay_at_pickup' : 'attempt_queued', latest(requestId));
   schedule();
   return publicOrder(findOrder(requestId));
 }
@@ -1062,11 +1064,12 @@ createServer(async (req, res) => {
           savePreference('auto_whatsapp', true);
           whatsapp.start();
         }
-        else if (action === 'pause') {
+        else if (action === 'pause' || action === 'disconnect') {
           savePreference('auto_whatsapp', false);
           savePreference('auto_replies', false);
           attendant.setActive(false);
-          whatsapp.pause();
+          if (action === 'disconnect') whatsapp.disconnect();
+          else whatsapp.pause();
         }
         else if (action === 'enable') {
           requireInput(integrationKeyHash, 'Configure ORDER_API_KEY antes de ativar o atendente.', 409);
@@ -1139,6 +1142,26 @@ createServer(async (req, res) => {
     if (whatsappAction && req.method === 'POST') {
       const [, id, action] = whatsappAction;
       const row = whatsappOrder(id);
+      if (action === 'received' && !row) {
+        const order = findOrder(id);
+        requireInput(order, 'Pedido não encontrado.', 404);
+        const attempt = latest(id);
+        requireInput(order.source === 'manual' && attempt?.method === 'pickup' &&
+          ['pay_at_pickup', 'paid'].includes(attempt.status),
+          'Pedido não está configurado para pagamento na retirada.', 409);
+        if (attempt.status === 'pay_at_pickup') {
+          db.exec('BEGIN IMMEDIATE');
+          try {
+            db.prepare("UPDATE attempts SET status='paid' WHERE id=? AND status='pay_at_pickup'").run(attempt.id);
+            db.prepare('UPDATE orders SET paid_at=? WHERE id=?').run(Date.now(), id);
+            db.exec('COMMIT');
+          } catch (error) {
+            db.exec('ROLLBACK');
+            throw error;
+          }
+        }
+        return send(res, 200, { received: true });
+      }
       requireInput(row, 'Pedido não encontrado.', 404);
       if (action === 'decide') {
         const { requestId, approve } = await jsonBody(req);

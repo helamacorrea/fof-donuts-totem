@@ -25,6 +25,7 @@ const labels = {
   expired: 'Cobrança expirada', review: 'Pagamento em conferência', error: 'Falha ao enviar cobrança'
 };
 const descriptions = {
+  pay_at_pickup: 'Seu pedido está em preparo. O pagamento será registrado na retirada.',
   queued: 'A maquininha está ocupada. Seu pagamento será enviado automaticamente quando chegar a vez.',
   canceling: 'Aguarde a confirmação do cancelamento antes de tentar de novo.',
   paid: 'Seu pedido já está na fila. Vamos chamar você pelo nome.',
@@ -93,7 +94,7 @@ function setMode(mode) {
 }
 function choices(disabled = false, cash = false) {
   return '<div class="payment-options">' +
-    Object.entries(methods).filter(([id]) => cash || id !== 'cash').map(([id, label]) =>
+    Object.entries(methods).filter(([id]) => (cash || id !== 'cash') && (manual || id !== 'pickup')).map(([id, label]) =>
       `<button class="payment-option" type="submit" name="method" value="${id}" ${disabled ? 'disabled' : ''}>
         <span class="payment-art payment-art--${id}" aria-hidden="true"><span></span></span>
         ${id === 'cash' ? 'Dinheiro' : label}</button>`
@@ -104,9 +105,9 @@ function showStep(next) {
   window.scrollTo(0, 0);
   if (next === 'welcome') {
     app.innerHTML = `<section class="welcome">
-      <div class="welcome-copy"><h1>Faça seu pedido aqui<span>.</span></h1>
-      <button class="primary" data-step="dining">Toque para iniciar o pedido <span aria-hidden="true">→</span></button></div>
+      <h1>Faça seu pedido aqui<span>.</span></h1>
       <div class="welcome-photo" role="img" aria-label="Donuts e hambúrguer Fof">${foodImage('fof-burger')}</div>
+      <div class="welcome-action"><button class="primary" data-step="dining">Toque para iniciar o pedido <span aria-hidden="true">→</span></button></div>
     </section>`;
   } else if (next === 'dining') {
     app.innerHTML = `<section class="stage"><h1>Onde você vai comer<span>?</span></h1>
@@ -590,6 +591,8 @@ function renderWhatsAppPanel() {
       ${state.qr ? `<p>No WhatsApp, abra Aparelhos conectados → Conectar um aparelho e leia o QR Code.</p>
         <img width="240" height="240" src="${escapeHtml(state.qr)}" alt="QR Code de pareamento do WhatsApp">` : ''}
       <button class="secondary" data-whatsapp-action="${state.status === 'connected' || state.status === 'connecting' ? 'pause' : 'connect'}">${state.status === 'connected' || state.status === 'connecting' ? 'Pausar conexão' : 'Conectar WhatsApp'}</button>
+      ${state.hasSavedSession || state.status === 'connected' || state.status === 'connecting'
+        ? '<button class="secondary" data-whatsapp-action="disconnect">Desconectar WhatsApp</button>' : ''}
     </article>
     <article class="panel">
       <h2>Grupo de motoboys</h2>
@@ -681,10 +684,10 @@ function showAdmin() {
   const delivered = adminOrders.filter(order =>
     order.preparation === 'delivered' && localDay(new Date(order.deliveredAt ?? order.createdAt)) === today
   ).reverse();
-  const orders = adminTab === 'preparing' ? preparing : delivered;
   const size = queueSize();
-  const pages = Math.max(1, Math.ceil(orders.length / size));
+  const pages = Math.max(1, Math.ceil(delivered.length / size));
   adminPage = Math.min(adminPage, pages - 1);
+  const orders = adminTab === 'preparing' ? preparing : delivered.slice(adminPage * size, (adminPage + 1) * size);
   const tabs = { preparing: `Em preparo (${preparing.length})`, delivered: `Entregues (${delivered.length})`,
     payments: `Pagamentos (${paymentQueue.length})`, stock: 'Produtos', history: 'Histórico', assistant: 'Atendente IA' };
   app.innerHTML = `<div class="admin-toolbar"><h1>Painel da loja</h1>
@@ -692,7 +695,7 @@ function showAdmin() {
     <nav class="category-nav" aria-label="Painel">${Object.entries(tabs).map(([id, label]) =>
       `<button data-admin-tab="${id}" aria-pressed="${adminTab === id}">${label}</button>`).join('')}</nav>
     ${adminLanUrl ? `<span class="admin-lan-address">No celular: <a href="${escapeHtml(adminLanUrl)}">${escapeHtml(adminLanUrl.replace('http://', ''))}</a></span>` : ''}
-    ${['preparing', 'delivered'].includes(adminTab) && pages > 1 ? `<div class="pagination">
+    ${adminTab === 'delivered' && pages > 1 ? `<div class="pagination">
       <button data-page="-1" aria-label="Página anterior" ${adminPage ? '' : 'disabled'}>‹</button>
       <span>${adminPage + 1} / ${pages}</span>
       <button data-page="1" aria-label="Próxima página" ${adminPage + 1 < pages ? '' : 'disabled'}>›</button>
@@ -715,7 +718,7 @@ function showAdmin() {
       : '<p class="muted">Nenhum pagamento na fila.</p>')
     : adminTab === 'history' ? renderHistory()
     : adminTab === 'assistant' ? renderWhatsAppPanel()
-    : orders.length ? `<div class="order-grid">${orders.slice(adminPage * size, (adminPage + 1) * size).map(order =>
+    : orders.length ? `<div class="order-grid">${orders.map(order =>
       `<article class="queue-card"><div class="queue-heading"><button class="queue-details" data-details="${order.id}" aria-label="Detalhes de ${escapeHtml(order.customer)}">
         <span class="thumb-stack">${order.items.slice(0, 3).map(item => foodImage(itemImage(item))).join('')}</span>
         <strong title="${escapeHtml(order.customer)}">${escapeHtml(order.customer)}</strong></button>

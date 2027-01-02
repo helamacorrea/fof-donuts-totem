@@ -194,6 +194,10 @@ export function createWhatsAppConnection(db, onMessage, {
       log('paused', {});
       current?.end();
     },
+    disconnect() {
+      this.pause();
+      db.exec("DELETE FROM whatsapp_state WHERE key = 'creds' OR key LIKE 'key:%'");
+    },
     cancelResponses: () => timing.cancel(),
     resetResponseTiming(chats) {
       timing.cancel(chats);
@@ -204,7 +208,7 @@ export function createWhatsAppConnection(db, onMessage, {
       responseMode = mode;
     },
     async status() {
-      return { status, connectionMessage, qr: qr ? await QRCode.toDataURL(qr, { margin: 2, width: 300 }) : null, group, responseMode };
+      return { status, connectionMessage, qr: qr ? await QRCode.toDataURL(qr, { margin: 2, width: 300 }) : null, group, responseMode, hasSavedSession: this.hasSavedSession };
     },
     groups,
     async sendCustomer(chat, text) {
