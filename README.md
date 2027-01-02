@@ -9,9 +9,13 @@ npm install
 npm start
 ```
 
-Abra o endereço informado pelo servidor e acrescente `/admin` em outra aba para abrir o painel da loja. Sem um `.env`, o modo padrão é **Simulação local**, na porta 3000. Escolha um produto, informe o nome, envie uma cobrança e use os botões de simulação para aprovar, recusar ou expirar. Um pedido pago entra em **Em preparo** e pode ser marcado como **Entregue** diretamente.
+O `npm start` abre o painel da loja em uma janela desktop e, com dois monitores em modo estendido, abre o totem em tela cheia no outro monitor. Sem um `.env`, o modo padrão é **Simulação local**, na porta 3000. Escolha um produto, informe o nome, envie uma cobrança e use os botões de simulação para aprovar, recusar ou expirar. Um pedido pago entra em **Em preparo** e pode ser marcado como **Entregue** diretamente.
 
-No Windows, clique duas vezes em **Iniciar Totem.bat** para rodar `npm start` e abrir as abas do totem e do painel. Na primeira execução, ele cria o atalho **Totem Fof Donuts** com ícone na mesma pasta.
+No Windows, o atalho **Iniciar Totem.bat** roda `npm start` e cria o atalho **Totem Fof Donuts** na primeira execução. No menu **Totem** do painel, use **Identificar monitores** e escolha o **Monitor do painel** e o **Monitor do totem**. A escolha é salva em `data/desktop-displays.json`. Com uma única tela, use **Prévia do totem em janela**. Se o monitor do totem sumir, o painel continua acessível e o totem volta para a tela configurada quando ela for reconectada. Fechar o painel encerra o aplicativo e o servidor local.
+
+Para rodar só o servidor e abrir as telas no navegador, use `npm run start:web`. Abra o endereço informado para o totem e acrescente `/admin` para o painel.
+
+O painel aberto pelo Electron faz login automático quando se conecta ao servidor pelo endereço local do próprio computador. Use esse modo em um computador com acesso restrito à equipe. Nos navegadores que entram com senha, a sessão vale por sete dias a partir do login e continua válida se o servidor reiniciar. Use **Sair** para encerrar a sessão desse navegador.
 
 O totem tem abas para xis, hambúrgueres, donuts, batatas e bebidas. O preço dos donuts é aplicado automaticamente pela quantidade de sabores no carrinho, em grupos de até quatro. Em **Produtos**, a equipe pode pausar um produto. O totem atualiza o cardápio durante a navegação e o backend impede gerar cobranças para itens pausados.
 

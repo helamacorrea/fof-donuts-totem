@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import QRCode from 'qrcode';
@@ -34,17 +34,23 @@ const passwordHash = value => createHash('sha256').update(value).digest();
 const configuredPassword = passwordHash(adminPassword);
 const integrationKey = process.env.ORDER_API_KEY || '';
 const integrationKeyHash = /^[a-f0-9]{64}$/.test(integrationKey) ? passwordHash(integrationKey) : null;
-const adminSessions = new Map();
+const desktopSession = process.send && process.argv.includes('--desktop') ? randomBytes(32).toString('hex') : null;
 const loginAttempts = new Map();
-const sessionSeconds = 8 * 60 * 60;
+const sessionSeconds = 7 * 24 * 60 * 60;
 const sessionCookie = 'fof_admin';
-function adminSession(req) {
+const sessionDigest = token => createHmac('sha256', configuredPassword).update(token).digest('hex');
+function adminSession(req, local) {
   const token = (req.headers.cookie ?? '').match(/(?:^|;\s*)fof_admin=([a-f0-9]{64})(?:;|$)/)?.[1];
-  return { token, valid: token && adminSessions.get(token) > Date.now() };
+  if (!token) return { valid: false };
+  if (desktopSession && timingSafeEqual(Buffer.from(token), Buffer.from(desktopSession))) {
+    return { desktop: local, valid: local };
+  }
+  const digest = sessionDigest(token);
+  return { digest, valid: !!findAdminSession.get(digest, Date.now()) };
 }
 function cleanAuthState() {
   const now = Date.now();
-  for (const [token, expiry] of adminSessions) if (expiry <= now) adminSessions.delete(token);
+  db.prepare('DELETE FROM admin_sessions WHERE expires_at <= ?').run(now);
   for (const [ip, entry] of loginAttempts) if (entry.until <= now) loginAttempts.delete(ip);
 }
 function loginPage(res, status = 200, message = '') {
@@ -80,7 +86,8 @@ async function login(req, res, ip) {
   }
   loginAttempts.delete(ip);
   const token = randomBytes(32).toString('hex');
-  adminSessions.set(token, Date.now() + sessionSeconds * 1000);
+  db.prepare('INSERT INTO admin_sessions (digest, expires_at) VALUES (?, ?)')
+    .run(sessionDigest(token), Date.now() + sessionSeconds * 1000);
   return res.writeHead(303, {
     Location: '/admin', 'Cache-Control': 'no-store',
     'Set-Cookie': `${sessionCookie}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${sessionSeconds}`
@@ -124,6 +131,9 @@ const db = new DatabaseSync('data/' + mode + '.sqlite');
 db.exec(`
   PRAGMA journal_mode = WAL;
   PRAGMA foreign_keys = ON;
+  CREATE TABLE IF NOT EXISTS admin_sessions (
+    digest TEXT PRIMARY KEY, expires_at INTEGER NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS orders (
     id TEXT PRIMARY KEY, customer TEXT NOT NULL, items TEXT NOT NULL, cents INTEGER NOT NULL,
     preparation TEXT CHECK (preparation IN ('preparing', 'ready', 'delivered')),
@@ -154,6 +164,7 @@ db.exec(`
     PRIMARY KEY (order_id, item_index)
   );
 `);
+const findAdminSession = db.prepare('SELECT 1 FROM admin_sessions WHERE digest=? AND expires_at > ?');
 db.exec(`CREATE TABLE IF NOT EXISTS whatsapp_order_notes (
   order_id TEXT PRIMARY KEY, note TEXT NOT NULL
 );
@@ -235,7 +246,7 @@ async function restoreAttendant() {
       chatGPTConnected = (await getStatus()).connected;
     }
     attendant.setActive(readPreference('auto_replies') !== '0' &&
-      readPreference('auto_whatsapp') !== '0' && whatsapp.connectionStatus === 'connected' &&
+      whatsapp.connectionStatus === 'connected' &&
       chatGPTConnected && !!integrationKeyHash && whatsappPixConfigured);
   } finally {
     checkingAttendant = false;
@@ -1066,22 +1077,25 @@ createServer(async (req, res) => {
         ? await mutateWhatsAppOrder(body.requestId, () => registerWhatsAppOrder(body)) : checkout(body, true));
     }
     if (path === '/admin/login' && req.method === 'POST') return await login(req, res, ip);
-    const session = adminSession(req);
+    const session = adminSession(req, local);
     const administrative = path === '/admin' || path.startsWith('/api/admin/') || /\/prepare$/.test(path);
     if ((administrative || (!local && path.startsWith('/api/'))) && !session.valid && (adminPassword || !local)) {
       if (path === '/admin') return loginPage(res);
       return send(res, 401, { error: 'Entre no painel para continuar.' });
     }
     if (path === '/admin/logout' && req.method === 'POST') {
-      if (session.valid) adminSessions.delete(session.token);
+      if (session.desktop) return res.writeHead(303, { Location: '/admin' }).end();
+      if (session.valid) db.prepare('DELETE FROM admin_sessions WHERE digest=?').run(session.digest);
       return res.writeHead(303, { Location: '/admin', 'Set-Cookie': `${sessionCookie}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0` }).end();
     }
     if (path === '/api/admin/whatsapp') {
       if (req.method === 'POST') {
         const { action, groupId, responseMode } = await jsonBody(req);
         if (action === 'connect') {
-          savePreference('auto_whatsapp', true);
           whatsapp.start();
+        }
+        else if (action === 'enable-auto-connect' || action === 'disable-auto-connect') {
+          savePreference('auto_whatsapp', action === 'enable-auto-connect');
         }
         else if (action === 'pause' || action === 'disconnect') {
           savePreference('auto_whatsapp', false);
@@ -1118,7 +1132,8 @@ createServer(async (req, res) => {
       }
       const state = await whatsapp.status();
       return send(res, 200, {
-        ...state, active: attendant.active, pixConfigured: whatsappPixConfigured, testNumber: attendant.testNumber,
+        ...state, autoConnect: readPreference('auto_whatsapp') !== '0',
+        active: attendant.active, pixConfigured: whatsappPixConfigured, testNumber: attendant.testNumber,
         orders: db.prepare('SELECT * FROM whatsapp_orders WHERE confirmed_at IS NULL AND replaced_by IS NULL AND canceled_at IS NULL ORDER BY created_at').all()
           .map(row => { const { pixCode, ...order } = whatsappOrderView(row); return order; })
       });
@@ -1365,7 +1380,8 @@ createServer(async (req, res) => {
       }));
       return send(res, 200, { orders: list.map(row => ({ ...publicOrder(row), delivery: deliveries.get(row.id),
         customerNote: notes.get(row.id), customerRequest: requests.get(row.id) })), paymentQueue: paymentQueue.map(publicOrder), preparedItems,
-        mode, attendantHealth: attendantHealth(), authEnabled: !!adminPassword, adminLanUrl: adminLanUrl(req.socket) });
+        mode, attendantHealth: attendantHealth(), authEnabled: !!adminPassword && !session.desktop,
+        adminLanUrl: adminLanUrl(req.socket) });
     }
     const preparationItem = path.match(/^\/api\/admin\/orders\/([0-9a-f-]{36})\/items\/(\d+)$/i);
     if (req.method === 'POST' && preparationItem) {
@@ -1501,8 +1517,15 @@ createServer(async (req, res) => {
     console.error('Falha interna ao ' + operation + ':', error.code ?? error.name, error.message);
     return send(res, 500, { error: 'Falha interna. O pedido pode ser retomado nesta tela.' });
   }
-}).listen(Number(process.env.PORT || 3000), bindHost, () => {
-  console.log('Totem Fof Donuts disponível em http://localhost:' + (process.env.PORT || 3000) + ' (' + mode + ')');
+}).listen(Number(process.env.PORT || 3000), bindHost, function () {
+  const localUrl = new URL('http://localhost');
+  localUrl.hostname = bindHost === '0.0.0.0' ? '127.0.0.1' : bindHost;
+  localUrl.port = this.address().port;
+  console.log('Totem Fof Donuts disponível em ' + localUrl.origin + ' (' + mode + ')');
+  if (process.send) {
+    process.on('disconnect', () => process.exit());
+    process.send({ url: localUrl.href, ...(desktopSession && { desktopSession }) });
+  }
   schedule();
   if (readPreference('auto_whatsapp') !== '0' && whatsapp.hasSavedSession) {
     try { whatsapp.start(); } catch { /* WhatsApp reports its startup failure in the panel. */ }

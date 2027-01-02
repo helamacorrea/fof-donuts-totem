@@ -611,6 +611,10 @@ function renderWhatsAppPanel() {
       <button class="secondary" data-whatsapp-action="${state.status === 'connected' || state.status === 'connecting' ? 'pause' : 'connect'}">${state.status === 'connected' || state.status === 'connecting' ? 'Pausar conexão' : 'Conectar WhatsApp'}</button>
       ${state.hasSavedSession || state.status === 'connected' || state.status === 'connecting'
         ? '<button class="secondary" data-whatsapp-action="disconnect">Desconectar WhatsApp</button>' : ''}
+      <p>Conexão automática ao iniciar: <strong>${state.autoConnect ? 'ativada' : 'desativada'}</strong></p>
+      <button class="secondary" data-whatsapp-action="${state.autoConnect ? 'disable-auto-connect' : 'enable-auto-connect'}">
+        ${state.autoConnect ? 'Desativar conexão automática' : 'Ativar conexão automática'}
+      </button>
     </article>
     <article class="panel">
       <h2>Grupo de motoboys</h2>
