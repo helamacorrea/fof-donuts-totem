@@ -1,12 +1,14 @@
 {
   "name": "fof-donuts-totem",
+  "main": "desktop.cjs",
   "private": true,
   "type": "module",
   "engines": {
     "node": ">=22.16.0"
   },
   "scripts": {
-    "start": "node --env-file-if-exists=.env server.mjs",
+    "start": "electron .",
+    "start:web": "node --env-file-if-exists=.env server.mjs",
     "ana": "node --env-file=.env agent/terminal.js"
   },
   "dependencies": {
@@ -17,5 +19,8 @@
     "qrcode": "^1.5.4",
     "sharp": "^0.35.6",
     "swagger-ui-dist": "^5.36.0"
+  },
+  "devDependencies": {
+    "electron": "^45.8.3"
   }
 }

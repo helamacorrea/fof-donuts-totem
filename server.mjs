@@ -1472,8 +1472,15 @@ createServer(async (req, res) => {
     console.error('Falha interna ao ' + operation + ':', error.code ?? error.name, error.message);
     return send(res, 500, { error: 'Falha interna. O pedido pode ser retomado nesta tela.' });
   }
-}).listen(Number(process.env.PORT || 3000), bindHost, () => {
-  console.log('Totem Fof Donuts disponível em http://localhost:' + (process.env.PORT || 3000) + ' (' + mode + ')');
+}).listen(Number(process.env.PORT || 3000), bindHost, function () {
+  const localUrl = new URL('http://localhost');
+  localUrl.hostname = bindHost === '0.0.0.0' ? '127.0.0.1' : bindHost;
+  localUrl.port = this.address().port;
+  console.log('Totem Fof Donuts disponível em ' + localUrl.origin + ' (' + mode + ')');
+  if (process.send) {
+    process.on('disconnect', () => process.exit());
+    process.send({ url: localUrl.href });
+  }
   schedule();
   if (readPreference('auto_whatsapp') !== '0' && whatsapp.hasSavedSession) {
     try { whatsapp.start(); } catch { /* WhatsApp reports its startup failure in the panel. */ }
