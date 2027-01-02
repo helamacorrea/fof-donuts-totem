@@ -3,7 +3,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
-import { methods, mercadoPago, ProviderError } from './payments.mjs';
+import QRCode from 'qrcode';
+import { dynamicQrOrder, mercadoPago, methods, pixCode, ProviderError } from './payments.mjs';
 import { products as defaultProducts, categories, priceCart, isDonut, ingredients, resolveChoices, legacySelections,
   productChoiceGroups, customizationLabel } from './public/catalog.mjs';
 import { renderWhatsAppMenu } from './whatsapp-menu.mjs';
@@ -205,6 +206,8 @@ try {
   addMissingColumns('whatsapp_order_requests', { changes: "TEXT NOT NULL DEFAULT '{}'", chat: 'TEXT' });
   addMissingColumns('whatsapp_order_request_decisions', { chat: 'TEXT', notified_at: 'INTEGER', approval_notice: 'TEXT' });
   addMissingColumns('attempts', {
+    integration: "TEXT NOT NULL DEFAULT 'point' CHECK (integration IN ('point', 'qr'))",
+    pix_code: 'TEXT',
     provider_id: 'TEXT', provider_status: 'TEXT', failures: 'INTEGER NOT NULL DEFAULT 0',
     cancel_key: 'TEXT', cancel_requested: 'INTEGER NOT NULL DEFAULT 0', simulation: 'TEXT'
   });
@@ -314,7 +317,9 @@ const publicOrder = row => {
     paidAt: row.paid_at ?? (paymentStatus === 'paid' ? observedAt : null),
     deliveredAt: row.delivered_at,
     preparation: row.preparation, payment: { requestId: attempt?.request_id ?? null, method: attempt?.method ?? null, status: paymentStatus,
-      terminalStatus: attempt?.provider_status ?? null, canSimulate: !production && !!attempt?.provider_id && paymentStatus === 'pending' }
+      terminalStatus: attempt?.provider_status ?? null, integration: attempt?.integration ?? null,
+      canSimulate: !production && !!attempt?.provider_id && paymentStatus === 'pending' &&
+        (mode === 'mock' || attempt.integration !== 'qr') }
   };
 };
 
@@ -326,10 +331,16 @@ function requireInput(condition, message, status = 400) {
 }
 const uuid = x => typeof x === 'string' && /^[0-9a-f-]{36}$/i.test(x);
 const isMethod = value => Object.hasOwn(methods, value);
-function addAttempt(orderId, requestId, method) {
+function paymentIntegration(method, source) {
+  if (method !== 'pix' || source !== 'kiosk') return 'point';
+  requireInput(mode === 'mock' || qrProvider, 'Pix indisponível no totem. Escolha outra forma de pagamento.', 409);
+  return 'qr';
+}
+
+function addAttempt(orderId, requestId, method, integration) {
   const timestamp = Date.now();
-  db.prepare(`INSERT INTO attempts (id, order_id, request_id, method, status, next_at, created_at)
-    VALUES (?, ?, ?, ?, 'queued', ?, ?)`).run(randomUUID(), orderId, requestId, method, timestamp, timestamp);
+  db.prepare(`INSERT INTO attempts (id, order_id, request_id, method, integration, status, next_at, created_at)
+    VALUES (?, ?, ?, ?, ?, 'queued', ?, ?)`).run(randomUUID(), orderId, requestId, method, integration, timestamp, timestamp);
 }
 
 function checkout({ requestId, customer, items, method, dining = null, cpf = '', phone = '' }, manual = false) {
@@ -355,7 +366,7 @@ function checkout({ requestId, customer, items, method, dining = null, cpf = '',
         .run(randomUUID(), requestId, requestId, method, cash ? 'paid' : 'pay_at_pickup', now, now);
       db.prepare("UPDATE orders SET preparation='preparing', paid_at=?, preparing_at=? WHERE id=?")
         .run(cash ? now : null, now, requestId);
-    } else addAttempt(requestId, requestId, method);
+    } else addAttempt(requestId, requestId, method, paymentIntegration(method, manual ? 'manual' : 'kiosk'));
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');
@@ -397,6 +408,7 @@ const whatsappPixToken = production ? process.env.MP_WHATSAPP_PIX_ACCESS_TOKEN
 const whatsappQrPos = production ? process.env.MP_WHATSAPP_QR_POS_ID
   : mode === 'sandbox' ? process.env.MP_WHATSAPP_QR_TEST_POS_ID : null;
 const whatsappPixConfigured = !!(whatsappPixToken && whatsappQrPos);
+const qrProvider = whatsappPixConfigured ? mercadoPago(whatsappPixToken, logPayment) : null;
 const courierSending = new Set();
 const whatsappOrderMutations = new Set();
 
@@ -463,20 +475,14 @@ async function registerWhatsAppOrder(body) {
   requireInput(!row.canceled_at, 'O pedido foi cancelado.', 409);
   if (row.payment_method === 'pix' && !row.provider_id) {
     requireInput(whatsappPixConfigured, 'Configure a credencial e o caixa do QR dinâmico do WhatsApp.', 503);
-    const amount = (row.cents / 100).toFixed(2);
     const providerOrder = await onlinePix('', {
       method: 'POST', headers: { 'X-Idempotency-Key': row.id },
-      body: JSON.stringify({
-        type: 'qr', total_amount: amount, external_reference: row.id, expiration_time: 'PT30M',
-        config: { qr: { external_pos_id: whatsappQrPos, mode: 'dynamic' } },
-        transactions: { payments: [{ amount }] }
-      })
+      body: JSON.stringify(dynamicQrOrder(row.id, row.cents, whatsappQrPos, 'PT30M'))
     });
-    const qr = providerOrder.type_response?.qr_data;
     requireInput(typeof providerOrder.id === 'string' && providerOrder.external_reference === row.id,
       'O Mercado Pago não retornou uma ordem correspondente ao pedido.', 502);
-    const pix = typeof qr === 'string' && /^000201/i.test(qr) && /0014br\.gov\.bcb\.pix/i.test(qr) ? qr : null;
-    db.prepare('UPDATE whatsapp_orders SET provider_id=?, pix_code=? WHERE id=?').run(providerOrder.id, pix, row.id);
+    db.prepare('UPDATE whatsapp_orders SET provider_id=?, pix_code=? WHERE id=?')
+      .run(providerOrder.id, pixCode(providerOrder), row.id);
     row = whatsappOrder(row.id);
   }
   requireInput(row.payment_method !== 'pix' || row.pix_code, 'O Mercado Pago não retornou um Pix Copia e Cola compatível.', 502);
@@ -776,7 +782,9 @@ function validateContact(cpf, phone) {
 
 // Both polling and a future webhook can reconcile the same authoritative order response.
 function applyProviderOrder(attempt, order) {
+  const qr = attempt.integration === 'qr';
   if (order?.id !== attempt.provider_id ||
+      (qr && (order.type !== 'qr' || order.external_reference !== attempt.id)) ||
       (order.external_reference !== undefined && order.external_reference !== attempt.id)) {
     throw new ProviderError(502);
   }
@@ -784,13 +792,14 @@ function applyProviderOrder(attempt, order) {
   let status = attempt.status;
   if (order.status === 'processed') {
     const expected = (findOrder(attempt.order_id).cents / 100).toFixed(2);
-    const received = String(payment?.paid_amount ?? order.total_paid_amount ?? '');
+    const received = String(payment?.paid_amount ?? order.total_paid_amount ?? (qr ? payment?.amount : '') ?? '');
     const exact = /^\d+(\.\d{1,2})?$/.test(received) && Number(received).toFixed(2) === expected;
+    const validPix = !qr || (payment?.payment_method?.id === 'pix' && Number(payment.amount) === Number(expected));
     status = order.external_reference === attempt.id && payment?.status === 'processed' &&
-      payment.status_detail === 'accredited' && exact ? 'paid' : 'review';
+      payment.status_detail === 'accredited' && exact && validPix ? 'paid' : 'review';
   } else if (['failed', 'expired', 'canceled'].includes(order.status)) {
     status = order.status === 'failed' ? 'declined' : order.status;
-  } else if (order.status === 'action_required' || order.status === 'refunded') {
+  } else if ((!qr && order.status === 'action_required') || order.status === 'refunded') {
     status = 'review';
   } else if (payment?.status_detail === 'cancellation_requested') {
     status = 'canceling';
@@ -822,34 +831,44 @@ function applyProviderOrder(attempt, order) {
 }
 
 function mockOrder(attempt) {
+  const qr = attempt.integration === 'qr';
   const status = attempt.cancel_requested ? 'canceled' : attempt.simulation
-    || (Date.now() - attempt.created_at >= 300_000 ? 'expired' : 'at_terminal');
+    || (Date.now() - attempt.created_at >= 300_000 ? 'expired' : qr ? 'created' : 'at_terminal');
+  const amount = (findOrder(attempt.order_id).cents / 100).toFixed(2);
   return {
-    id: attempt.provider_id, external_reference: attempt.id, status,
+    id: attempt.provider_id, external_reference: attempt.id, type: attempt.integration, status,
     transactions: { payments: [{ status, status_detail: 'accredited',
-      paid_amount: (findOrder(attempt.order_id).cents / 100).toFixed(2) }] }
+      amount, paid_amount: amount, ...(qr && { payment_method: { id: 'pix' } }) }] }
   };
 }
 
 async function reconcile(attempt) {
+  const qr = attempt.integration === 'qr';
+  const gateway = qr ? qrProvider : provider;
+  if (mode !== 'mock' && !gateway) throw new ProviderError(503);
   if (!attempt.provider_id) {
-    const order = provider ? await provider.create(attempt, findOrder(attempt.order_id).cents, terminal)
-      : { id: 'mock-' + attempt.id, status: 'created' };
-    if (typeof order?.id !== 'string') throw new ProviderError(502);
-    db.prepare('UPDATE attempts SET provider_id=?, provider_status=?, next_at=?, failures=0 WHERE id=?')
-      .run(order.id, order.status ?? 'created', Date.now() + 3000, attempt.id);
+    const cents = findOrder(attempt.order_id).cents;
+    const order = !gateway ? { id: 'mock-' + attempt.id, type: attempt.integration, external_reference: attempt.id }
+      : qr ? await gateway.createQr(attempt, cents, whatsappQrPos) : await gateway.create(attempt, cents, terminal);
+    if (typeof order?.id !== 'string' || (qr && (order.type !== 'qr' || order.external_reference !== attempt.id))) {
+      throw new ProviderError(502);
+    }
+    const code = !qr ? null : gateway ? pixCode(order) : 'PIX DE TESTE — SEM VALOR — ' + attempt.id;
+    db.prepare('UPDATE attempts SET provider_id=?, provider_status=?, pix_code=?, next_at=?, failures=0 WHERE id=?')
+      .run(order.id, order.status ?? 'created', code, Date.now() + 3000, attempt.id);
     return;
   }
-  if (!provider) return applyProviderOrder(attempt, mockOrder(attempt));
+  if (!gateway) return applyProviderOrder(attempt, mockOrder(attempt));
   if (attempt.cancel_requested === 1) {
     try {
-      const order = await provider.cancel(attempt);
+      const order = await gateway.cancel(attempt);
       db.prepare('UPDATE attempts SET cancel_requested=2 WHERE id=?').run(attempt.id);
       if (order?.id) return applyProviderOrder(attempt, order);
     } catch (error) {
       if (!(error instanceof ProviderError) || error.status !== 409) throw error;
-      const order = await provider.get(attempt);
-      if (['created', 'at_terminal'].includes(order.status) &&
+      const order = await gateway.get(attempt);
+      if (qr && order.status === 'created') throw error;
+      if (!qr && ['created', 'at_terminal'].includes(order.status) &&
           order.transactions?.payments?.[0]?.status_detail !== 'cancellation_requested') {
         db.prepare("UPDATE attempts SET cancel_requested=0, status='pending' WHERE id=?").run(attempt.id);
         attempt.status = 'pending';
@@ -859,7 +878,7 @@ async function reconcile(attempt) {
       return applyProviderOrder(attempt, order);
     }
   }
-  applyProviderOrder(attempt, await provider.get(attempt));
+  applyProviderOrder(attempt, await gateway.get(attempt));
 }
 
 let timer;
@@ -1401,7 +1420,16 @@ createServer(async (req, res) => {
     if (req.method === 'GET' && !action) {
       const order = findOrder(id);
       requireInput(order, 'Pedido não encontrado.', 404);
-      return send(res, 200, publicOrder(order));
+      const attempt = latest(id);
+      const view = publicOrder(order);
+      if (attempt?.integration === 'qr' && attempt.status === 'pending') {
+        if (attempt.pix_code) {
+          view.payment.pixQrImage = await QRCode.toDataURL(attempt.pix_code, { margin: 4, scale: 8 });
+        } else if (attempt.provider_id) {
+          view.payment.pixUnavailable = true;
+        }
+      }
+      return send(res, 200, view);
     }
     requireInput(req.method === 'POST' && action, 'Operação inválida.', 405);
     const body = await jsonBody(req);
@@ -1416,7 +1444,7 @@ createServer(async (req, res) => {
       if (!previous) {
         requireInput(retryable.includes(attempt.status), 'A cobrança anterior ainda está em aberto.', 409);
         checkAvailability(JSON.parse(order.items));
-        addAttempt(id, body.requestId, body.method);
+        addAttempt(id, body.requestId, body.method, paymentIntegration(body.method, order.source));
         logPayment('attempt_queued', latest(id));
       }
     }
@@ -1429,6 +1457,7 @@ createServer(async (req, res) => {
     }
     if (action === 'simulate') {
       requireInput(!production, 'Simulação disponível apenas em ambiente de teste.', 403);
+      requireInput(mode === 'mock' || attempt.integration !== 'qr', 'Teste o QR com uma conta de comprador de teste.', 409);
       requireInput(attempt.status === 'pending' && attempt.provider_id, 'Aguarde a criação da cobrança.', 409);
       requireInput(['processed', 'failed', 'expired'].includes(body.status), 'Resultado inválido.');
       logPayment('simulation_requested', attempt, { requestedStatus: body.status });

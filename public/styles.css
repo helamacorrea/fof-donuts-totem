@@ -96,6 +96,15 @@ input[type=radio] { accent-color: var(--pink); }
 @keyframes payment-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .payment-spinner { animation: none; } }
 .payment .payment-context { margin-bottom: 9px; font-weight: 700; }
+.payment-with-qr { max-width: 620px; padding: clamp(12px, 2vw, 28px); }
+.payment-qr {
+  display: block;
+  width: min(100%, 480px, 62dvh);
+  height: auto;
+  margin: 12px auto;
+  background: #fff;
+  image-rendering: pixelated;
+}
 .amount { display: block; margin: 16px 0; font-size: 1.6rem; }
 .simulation { border: 1px solid var(--line); border-radius: 12px; padding: 12px; margin-bottom: 9px; }
 .simulation p { margin-bottom: 8px; }

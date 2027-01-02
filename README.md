@@ -60,6 +60,8 @@ No computador do totem, rode `npm install` e `npm start`. Abra **Painel da loja 
 
 Para Pix no WhatsApp, configure uma integração de QR Code do Mercado Pago e o ID externo de um caixa associado à loja. Em produção, use `MP_WHATSAPP_PIX_ACCESS_TOKEN` e `MP_WHATSAPP_QR_POS_ID`. Em sandbox, use `MP_WHATSAPP_PIX_TEST_ACCESS_TOKEN` e `MP_WHATSAPP_QR_TEST_POS_ID`. A API de QR dinâmico gera o Pix Copia e Cola sem pedir e-mail ao cliente. O modo mock aceita pedidos de retirada pela API e não cria Pix no Mercado Pago.
 
+O Pix do totem usa essa mesma configuração de QR dinâmico e funciona com o atendente do WhatsApp desativado. O QR aparece na tela do totem e a cobrança tem validade de cinco minutos. O cliente pode trocar a forma de pagamento após o Mercado Pago confirmar o cancelamento ou a expiração do Pix. Crédito e débito no totem e Pix do pedido manual usam a Point. O modo mock exibe um QR demonstrativo sem valor.
+
 Os pedidos pelo WhatsApp aparecem em **Atendente IA** enquanto aguardam pagamento. Após a compensação do Pix, o pedido entra automaticamente em **Em preparo**. A entrega em Farroupilha soma R$ 10,00. Um pedido com pagamento na retirada entra em preparo quando a loja registra o recebimento. Selecione o grupo de motoboys na aba e use **🏍️ Enviar** no cartão de entrega aprovado.
 
 Use a chave Bearer da integração nas rotas abaixo. O atendimento usa essas mesmas rotas.

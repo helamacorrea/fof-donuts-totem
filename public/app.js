@@ -338,14 +338,32 @@ function showBasket() {
 function showOrder() {
   const { payment } = order;
   const status = payment.status;
+  const qr = payment.integration === 'qr';
+  const qrImage = qr && status === 'pending' && payment.pixQrImage;
   const atTerminal = status === 'pending' && payment.terminalStatus === 'at_terminal';
-  const instruction = status === 'pending'
+  let title = labels[status];
+  let instruction = status === 'pending'
     ? (atTerminal ? 'Se ainda não pagou, conclua na maquininha. A confirmação aparece aqui automaticamente.' : 'Estamos preparando o pagamento na maquininha. Pode aguardar nesta tela.')
     : descriptions[status];
-  app.innerHTML = `<section class="payment panel">
-    <div class="payment-icon ${status === 'paid' ? 'success' : ''}" aria-hidden="true">${atTerminal ? '<span class="payment-spinner"></span>' : status === 'paid' ? '✓' : '✿'}</div>
+  if (qr) {
+    if (status === 'queued') {
+      title = 'Na fila de pagamento';
+      instruction = 'Vamos gerar seu QR Code quando chegar a sua vez.';
+    } else if (status === 'pending') {
+      title = qrImage ? 'Pague com Pix' : payment.pixUnavailable ? 'QR Code indisponível' : 'Gerando QR Code…';
+      instruction = qrImage ? 'Escaneie com o app do seu banco. A confirmação aparece aqui automaticamente.'
+        : payment.pixUnavailable ? 'Cancele a cobrança para tentar novamente.' : 'Aguarde nesta tela.';
+    } else if (status === 'canceling') {
+      title = 'Cancelando cobrança…';
+    } else if (status === 'review' || status === 'error') {
+      instruction = 'Chame a equipe para conferir o Pix.';
+    }
+  }
+  app.innerHTML = `<section class="payment panel ${qrImage ? 'payment-with-qr' : ''}">
+    ${qrImage ? '' : `<div class="payment-icon ${status === 'paid' ? 'success' : ''}" aria-hidden="true">${atTerminal ? '<span class="payment-spinner"></span>' : status === 'paid' ? '✓' : '✿'}</div>`}
     <p class="payment-context">${escapeHtml(order.customer)} · ${methods[payment.method]}</p>
-    <div role="status"><h1>${labels[status]}</h1><p>${instruction}</p></div><strong class="amount">${money(order.cents)}</strong>
+    <div role="status"><h1>${title}</h1><p>${instruction}</p></div><strong class="amount">${money(order.cents)}</strong>
+    ${qrImage ? `<img class="payment-qr" src="${escapeHtml(qrImage)}" alt="QR Code para pagamento via Pix">` : ''}
     ${payment.canSimulate ? `<div class="simulation"><p>Simular resultado de teste</p><div class="actions">
       <button data-action="simulate" data-status="processed">Aprovar</button>
       <button data-action="simulate" data-status="failed">Recusar</button>
