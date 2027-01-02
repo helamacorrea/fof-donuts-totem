@@ -15,6 +15,8 @@ No Windows, o atalho **Iniciar Totem.bat** roda `npm start` e cria o atalho **To
 
 Para rodar só o servidor e abrir as telas no navegador, use `npm run start:web`. Abra o endereço informado para o totem e acrescente `/admin` para o painel.
 
+O painel aberto pelo Electron faz login automático quando se conecta ao servidor pelo endereço local do próprio computador. Use esse modo em um computador com acesso restrito à equipe. Nos navegadores que entram com senha, a sessão vale por sete dias a partir do login e continua válida se o servidor reiniciar. Use **Sair** para encerrar a sessão desse navegador.
+
 O totem tem abas para xis, hambúrgueres, donuts, batatas e bebidas. O preço dos donuts é aplicado automaticamente pela quantidade de sabores no carrinho, em grupos de até quatro. Em **Produtos**, a equipe pode pausar um produto. O totem atualiza o cardápio durante a navegação e o backend impede gerar cobranças para itens pausados.
 
 ## Testar com o Mercado Pago

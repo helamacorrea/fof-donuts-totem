@@ -1,4 +1,4 @@
-const { app, BrowserWindow, clipboard, dialog, Menu, screen, shell } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, Menu, screen, session, shell } = require('electron');
 const { fork } = require('node:child_process');
 const { readFileSync, writeFileSync } = require('node:fs');
 const { networkInterfaces } = require('node:os');
@@ -6,6 +6,7 @@ const { join } = require('node:path');
 
 const settingsPath = join('data', 'desktop-displays.json');
 const adminPages = new Set(['/admin', '/admin/login', '/admin/logout', '/api-docs']);
+const adminPartition = 'fof-desktop-admin';
 const selected = { admin: null, kiosk: null };
 let server;
 let origin;
@@ -135,7 +136,7 @@ function createWindow(role, options) {
       sandbox: true,
       contextIsolation: true,
       nodeIntegration: false,
-      ...(customer && { preload: join(__dirname, 'desktop-kiosk.cjs') })
+      ...(customer ? { preload: join(__dirname, 'desktop-kiosk.cjs') } : { partition: adminPartition })
     }
   });
   window.on('page-title-updated', event => event.preventDefault());
@@ -232,13 +233,13 @@ function syncDisplays({ moveAdmin = false } = {}) {
 
 function startServer() {
   return new Promise((resolve, reject) => {
-    server = fork(join(__dirname, 'server.mjs'), [], {
+    server = fork(join(__dirname, 'server.mjs'), ['--desktop'], {
       execPath: process.env.npm_node_execpath || 'node',
       execArgv: ['--env-file-if-exists=.env'],
       windowsHide: true
     });
     server.once('error', reject);
-    server.once('message', message => resolve(new URL(message.url)));
+    server.once('message', resolve);
     server.once('exit', () => {
       if (quitting) return;
       if (!origin) reject(new Error('O servidor encerrou durante a inicialização. Confira o terminal.'));
@@ -256,7 +257,13 @@ app.on('before-quit', () => {
 });
 
 app.whenReady().then(async () => {
-  origin = await startServer();
+  const { url, desktopSession } = await startServer();
+  origin = new URL(url);
+  if (desktopSession && (['localhost', '[::1]'].includes(origin.hostname) || origin.hostname.startsWith('127.'))) {
+    await session.fromPartition(adminPartition).cookies.set({
+      url: origin.href, name: 'fof_admin', value: desktopSession, path: '/', httpOnly: true, sameSite: 'strict'
+    });
+  }
   loadDisplays();
   const display = selectedDisplay('admin') ?? screen.getPrimaryDisplay();
   admin = createWindow('admin', display.workArea);
